@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 from ...utils.llm_client import llm_chat, run_parallel
-from ...utils.ontology_normalize import normalize_chunk_ontology
+from ...utils.ontology_normalize import drop_recital_rules, normalize_chunk_ontology
 from ...utils.ontology_schema import build_ontology_model
 from ...utils.persist import append_dedup_csv
 from ...utils.vocabulary import load_vocabulary, render_prompt
@@ -106,15 +106,23 @@ def revise_ontologies(
     revision_round: int = 1,
     normalize_after_revision: bool = True,
     vocabulary_path: str | None = None,
+    seed: int | None = None,
+    drop_recitals: bool = False,
 ) -> pd.DataFrame:
 
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
     schema_model = build_ontology_model(vocabulary_path) if json_mode else None
 
     def _normalize(ontology: dict) -> tuple[dict, list]:
+        # A revision can re-add recital rules (e.g. on a reviewer's suggestion): drop them again.
+        dropped = 0
+        if drop_recitals:
+            ontology, dropped = drop_recital_rules(ontology)
+        note = [{"code": "recital_rules_dropped", "detail": str(dropped)}] if dropped else []
         if not normalize_after_revision:
-            return ontology, []
-        return normalize_chunk_ontology(ontology, load_vocabulary(vocabulary_path))
+            return ontology, note
+        normalized, changes = normalize_chunk_ontology(ontology, load_vocabulary(vocabulary_path))
+        return normalized, note + changes
 
     ontology_reviews = load_ontology_reviews(
         batch_id=batch_id,
@@ -130,6 +138,11 @@ def revise_ontologies(
             "round": revision_round,
             "CELEX": row["CELEX"],
             "text": row["text"],
+            # Token usage of the revision call (empty when no call was made),
+            # so a cut-off answer is visible next to its status
+            "done_reason": "",
+            "prompt_tokens": 0,
+            "output_tokens": 0,
         }
 
         if not row["revision_required"]:
@@ -151,11 +164,14 @@ def revise_ontologies(
         response = llm_chat(
             llm_backend, model, rendered_system_prompt, user_prompt, temperature,
             schema_model=schema_model,
+            seed=seed,
             num_ctx=num_ctx,
             max_tokens=num_predict,
         )
         revision_text = response.content
         done_reason = response.done_reason
+        base.update(done_reason=done_reason, prompt_tokens=response.prompt_tokens,
+                    output_tokens=response.output_tokens)
 
         revised_ontology_json, used_fallback = extract_json(revision_text, row["ontology"])
 

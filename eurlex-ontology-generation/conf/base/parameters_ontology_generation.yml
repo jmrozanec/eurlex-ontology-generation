@@ -11,6 +11,9 @@ ontology_generation:
   batch_group_size: 1000  # Number of batches that are grouped into the same persistent file
   output_directory: data/04_feature/ontology_candidates
   temperature: 0.1        # Controls randomness: lower values (close to 0) make output deterministic
+  seed: 42                # Fixed sampling seed, so reruns with the same settings are comparable
+  drop_recital_rules: true  # Drop rules the model tags provision "recital" (recitals do not bind; T4 fix 3)
+  num_ctx: 8192           # Ollama context window; set explicitly so it does not depend on the server default
   ontology_domain: ODRL   # Domain of the ontology
   json_mode: true
 
@@ -41,6 +44,16 @@ ontology_generation:
     - prohibitions: actions a party MUST NOT perform.
     - duties: actions a party MUST perform.
     Each rule has an action, a party (who holds the permission/prohibition/duty), optionally an assigner (who grants or imposes it), an asset (what the action applies to) and constraints.
+
+    RULE TYPE. Choose the list from the verb of the sentence, never from its topic:
+    - "shall", "must", "is required to", "shall ensure", "shall notify", "shall lay down" -> duties.
+    - "shall not", "must not", "may not", "is prohibited", "no ... shall" -> prohibitions.
+    - "may", "is authorised to", "is allowed to", "is approved", "by way of derogation ... may" -> permissions.
+    - "shall not apply" or "except where" that lifts an obligation -> permissions (being excused from that obligation).
+    - Not a rule, leave it out: definitions, scope ("This Regulation applies to"), entry into force or application dates, amending instructions ("Article 3 is replaced by"), "This Decision is addressed to", descriptions.
+    Check every rule before writing it: a prohibition needs a negation (not, no, prohibited) in the sentence; "shall" without a negation is a duty, not a prohibition; "may" is a permission, never a duty.
+
+    GRANULARITY. One rule per actor and action. When one sentence gives the same actor several verbs for the same object ("shall purchase, sell or otherwise deal in"), or one verb with several objects ("shall notify the date, the quantity and the place"), write ONE rule: action_label names all the verbs, action_object lists all the objects. Points (a), (b), (c) that each set their own obligation, and separate paragraphs, stay separate rules.
     Permission, Prohibition, Duty, Constraint, Policy, Assignee and Target are ODRL structure: NEVER create classes with these words in their name (no "AuditDuty", no "AccessPermissionTarget"). Express them as rules instead.
 
     CLASSES. Every class has:
@@ -49,12 +62,22 @@ ontology_generation:
     {upper_ontology}
     - kind: "individual" for ONE named thing (Latvia, the European Commission, the European Globalisation Adjustment Fund, Regulation (EU) No 1309/2013); "class" for a KIND of thing (Member State, application, financial contribution). Countries, institutions, bodies and named funds or programmes are ALWAYS individuals.
 
-    ACTIONS. "action" is one canonical verb from: {actions}. Use "other" only if none fits. Always also give "action_label": the action as worded in the text, snake_case (e.g. provide_financial_contribution).
+    ACTIONS. "action" is one canonical verb from: {actions}. Use "other" only if none fits. Always also give "action_label": the action as worded in the text, snake_case verb plus object.
+
+    OBJECT. "asset" is the short class name of what the action applies to (it links the rule to a class). "action_object" is the same thing copied word for word from the text WITH all its qualifiers: not "vehicles" but "vehicles registered before 1 January 2010 with a maximum mass above 3.5 tonnes"; not "reports" but "annual reports on the use of the funds received under the programme". Never shorten action_object to the class name. action_object is a NOUN PHRASE, never a sentence: no "shall", "must" or other verb of the provision, no subject in front of it ("the Member State shall notify the measures" -> "the measures"). Conditions (where, unless, subject to, for the purpose of) go into constraints, not into action_object.
 
     CONSTRAINTS. Each constraint is {{left_operand, operator, right_operand, unit}}:
     - left_operand from: {left_operands}
     - operator from: {operators}
     - right_operand copied from the text (dates as YYYY-MM-DD; amounts as digits with the currency in unit).
+    Give EVERY condition the sentence attaches to the rule its own constraint; do not keep only the first one:
+    - purpose ("for the purpose of", "in order to", "to ensure that") -> purpose;
+    - exception ("except", "unless", "with the exception of", "without prejudice to") -> condition, right_operand starting "except ";
+    - prerequisite ("subject to", "provided that", "where", "if", "in accordance with", "under the conditions set out in") -> condition;
+    - restriction of scope ("only", "solely", "limited to") -> condition;
+    - deadlines, dates, periods and amounts -> dateTime / elapsedTime / payAmount;
+    - triggering events ("in the event of", "upon", "on arrival") -> event.
+    Copy each right_operand word for word, including article references ("Article 5(3)").
 
     RELATIONSHIPS. "relation" is one of: {relations}. Use the active direction (A funds B, not B funded_by A).
 
@@ -69,40 +92,44 @@ ontology_generation:
   user_prompt_template: |
     Analyze the following EUR-Lex legal text fragment and extract an ODRL-aligned ontology.
 
-    Return ONLY a single valid JSON object with this structure (values are illustrative):
+    Return ONLY a single valid JSON object with this structure. Every value in <angle brackets> is a PLACEHOLDER that describes what goes there: replace it with content taken from the EUR-Lex text below, or leave the list out/empty if the text has nothing of that kind. Never copy a placeholder, and never output a rule, amount or date that is not in the text.
 
     {{
-      "ontology_name": "ShortUniqueName",
-      "description": "Short explanation of this ontology's coverage",
+      "ontology_name": "<ShortUniqueName>",
+      "description": "<short explanation of what this fragment covers>",
       "odrl_alignment": {{
         "core_entities": ["Asset", "Party", "Permission", "Prohibition", "Duty", "Constraint"],
-        "extensions": ["NameOfEachLegal_extensionClass"]
+        "extensions": ["<name of each Legal_extension class>"]
       }},
       "classes": [
-        {{"name": "European_Commission", "type": "Party", "is_a": "EUInstitution", "kind": "individual", "description": "Definition grounded in the text"}},
-        {{"name": "FinancialContribution", "type": "Asset", "is_a": "FinancialInstrument", "kind": "class", "description": "Definition grounded in the text"}}
+        {{"name": "<NameAsInText>", "type": "<one core type>", "is_a": "<one parent from the upper ontology>", "kind": "<individual or class>", "description": "<definition grounded in the text>"}}
       ],
       "relationships": [
-        {{"source": "ClassOrIndividualA", "relation": "funds", "target": "ClassOrIndividualB", "description": "Relationship description"}}
+        {{"source": "<class or individual>", "relation": "<one allowed relation>", "target": "<class or individual>", "description": "<relationship as stated in the text>"}}
       ],
       "rights_model": {{
         "permissions": [
-          {{"action": "provide", "action_label": "provide_financial_contribution", "party": "PartyName", "assigner": "", "asset": "AssetName", "provision": "article",
-            "constraints": [{{"left_operand": "payAmount", "operator": "lteq", "right_operand": "50000000", "unit": "EUR"}}]}}
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MAY act>", "assigner": "<who grants it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
+            "constraints": [{{"left_operand": "<allowed left operand>", "operator": "<allowed operator>", "right_operand": "<value copied word for word from the text>", "unit": "<unit from the text, or empty>"}}]}}
         ],
-        "prohibitions": [],
+        "prohibitions": [
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST NOT act>", "assigner": "<who imposes it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
+            "constraints": []}}
+        ],
         "duties": [
-          {{"action": "submit", "action_label": "submit_application", "party": "PartyName", "assigner": "", "asset": "AssetName", "provision": "article",
-            "constraints": [{{"left_operand": "dateTime", "operator": "lteq", "right_operand": "2019-12-31", "unit": ""}}]}}
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST act>", "assigner": "<who imposes it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
+            "constraints": []}}
         ]
       }},
       "legal_patterns": [
-        {{"pattern_name": "PatternName", "description": "Description of the legal interaction", "entities_involved": ["Entity1", "Entity2"]}}
+        {{"pattern_name": "<PatternName>", "description": "<the legal interaction>", "entities_involved": ["<entity>", "<entity>"]}}
       ],
       "example_instances": [
-        {{"entity": "EntityName", "example_value": "Short value copied from the text", "source_context": "The sentence it comes from, copied from the text"}}
+        {{"entity": "<entity>", "example_value": "<short value copied from the text>", "source_context": "<the sentence it comes from, copied from the text>"}}
       ]
     }}
+
+    The structure shows ONE placeholder rule per list only to show the format. Write one rule per rule the text actually states: each list may hold none, one or many rules, and the three lists need not be the same length (a fragment with only duties has empty permissions and prohibitions). Put a constraint only for a condition, date, amount or limit written in the text; otherwise use "constraints": [].
 
     EUR-Lex text:
     {text}
