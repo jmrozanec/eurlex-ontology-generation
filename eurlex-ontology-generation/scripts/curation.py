@@ -23,8 +23,11 @@ from eurlex_ontology_generation.agent.workbench import Workbench  # noqa: E402
 
 
 def _summary(d: dict) -> str:
-    target = d.get("entity") or d.get("rule_id") or f"{d.get('entities')} -> {d.get('into')}"
-    detail = ", ".join(f"{k}={d[k]}" for k in ("is_a", "type_value", "kind") if d.get(k))
+    if d.get("type") == "keep_distinct":
+        target = " / ".join(d.get("entities") or [])
+    else:
+        target = d.get("entity") or d.get("rule_id") or d.get("chunk_id") or f"{d.get('entities')} -> {d.get('into')}"
+    detail = ", ".join(f"{k}={d[k]}" for k in ("is_a", "type_value", "kind", "target", "link_id") if d.get(k))
     return f"{d['id']}  {d['status']:<22} {d['type']:<15} {target}  {detail}"
 
 

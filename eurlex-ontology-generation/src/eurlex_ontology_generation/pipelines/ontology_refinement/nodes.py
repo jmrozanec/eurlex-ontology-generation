@@ -7,7 +7,11 @@ Steps (no LLM involved; Wikidata is optional and off by default):
   1. remove ODRL meta-model leakage (AuditDuty, ...PermissionTarget)
   2. split composite parties (EuropeanParliamentAndCouncil)
   3. rename known entities to their gazetteer name and merge duplicates
-     (SolidarityFund / EU Solidarity Fund -> European_Union_Solidarity_Fund)
+     (SolidarityFund / EU Solidarity Fund -> European_Union_Solidarity_Fund);
+     merge the spellings of one entity found by utils/entity_identity.py (same
+     trusted identifier, or a prefixed spelling of a gazetteer entity:
+     EU_Commission -> European_Commission); the uncertain pairs go to
+     `report["identity"]["candidates"]` (data/08_reporting/entity_candidates.json)
   4. resolve type, is_a and kind for every entity (gazetteer > declared is_a >
      head-noun keyword > declared type); optionally confirm low-confidence
      kinds against Wikidata (P31 vs P279)
@@ -16,6 +20,9 @@ Steps (no LLM involved; Wikidata is optional and off by default):
      relations; merge rules/relationships that became identical
   7. consistency report: rule-slot typing, undefined references, isolated
      entities, low-confidence decisions for human review
+  8. review layers (utils/review_layers.py): every element gets a
+     `review_status`; `split_review_layers` writes the core ontology and the
+     unreviewed layer (elements only from chunks that never passed review)
 """
 from __future__ import annotations
 
@@ -25,12 +32,19 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from ...utils.changelog import change, class_target, stamp
+from ...utils.concept_linking import apply_links, link_decisions, load_links
+from ...utils.entity_identity import candidate_clusters, concept_info, find_identities
 from ...utils.entity_linking import WikidataLinker, load_gazetteer
 from ...utils.ontology_normalize import CORE_ENTITIES, split_composite, type_entity
 from ...utils.ontology_schema import RULE_KINDS
+from ...utils.provenance import evidence_of, merge_evidence
+from ...utils.review_layers import assign_review_status, layer_counts, split_layers
+from ...utils.review_layers import load_chunk_reviews as _load_chunk_reviews
 from ...utils.vocabulary import load_vocabulary
 
 MAX_DESCRIPTIONS = 3
+MAX_EVIDENCE = 10      # evidence items kept per entity, rule and constraint
 
 
 def _dicts(value: Any) -> list[dict]:
@@ -68,6 +82,27 @@ def _item_id(kind: str, subject: str) -> str:
     return f"{kind}:{hashlib.sha1(subject.encode()).hexdigest()[:10]}"
 
 
+def load_concept_links(path: str | None) -> dict:
+    """Concept links (Wikidata / EuroVoc) written by scripts/link_concepts.py, {} if absent."""
+    return load_links(path)
+
+
+def load_chunk_reviews(directory: str | None) -> dict:
+    """Review verdict per chunk, from the partition merge provenance (`chunk_reviews`)."""
+    return _load_chunk_reviews(directory)
+
+
+def extract_entity_candidates(report: dict) -> dict:
+    """The identity part of the refinement report: merges done and candidate clusters
+    for a person (data/08_reporting/entity_candidates.json)."""
+    return report.get("identity") or {"merged": [], "candidates": [], "counts": {}}
+
+
+def split_review_layers(refined: dict) -> tuple[dict, dict]:
+    """(core ontology, unreviewed layer) of a refined ontology with review_status."""
+    return split_layers(refined)
+
+
 def load_curation(path: str | None) -> list[dict]:
     """Accepted curation decisions (JSONL written by the MCP server / scripts/curation.py).
     Only `status: accepted` lines are applied; pending and rejected ones are ignored."""
@@ -85,13 +120,24 @@ def load_curation(path: str | None) -> list[dict]:
 def refine_ontology(merged: dict, wikidata: dict | None = None,
                     vocabulary_path: str | None = None,
                     curation: list[dict] | None = None,
-                    min_documents_for_class: int = 3) -> tuple[dict, dict]:
+                    min_documents_for_class: int = 3,
+                    links: dict | None = None,
+                    chunk_reviews: dict | None = None,
+                    layers: str = "split") -> tuple[dict, dict]:
     """See module docstring. `curation` holds accepted decisions (set_typing,
-    merge_entities, remove_rule, promote_class, demote_class); they are applied
-    last, so a person's decision always wins over heuristics.
+    merge_entities, keep_distinct, remove_rule, promote_class, demote_class,
+    accept_link, reject_link, set_link, ...); they are applied last, so a person's
+    decision always wins over heuristics.
     Classes supported by fewer than `min_documents_for_class` acts get
-    status `candidate` (kept, flagged) unless promoted by a decision."""
+    status `candidate` (kept, flagged) unless promoted by a decision.
+    `links` (scripts/link_concepts.py, via load_concept_links) adds Wikidata /
+    EuroVoc links; gazetteer identifiers are never overwritten.
+    `chunk_reviews` (load_chunk_reviews) says why each unapproved chunk is out;
+    `layers`: 'split' (core = elements with approved support, see
+    utils/review_layers.py) or 'all' (everything in the core, as before).
+    The output holds both layers, each element with its `review_status`."""
     curation = curation or []
+    links = links or {}
     vocab = load_vocabulary(vocabulary_path)
     gazetteer = load_gazetteer(None, vocabulary_path)
     wikidata = wikidata or {}
@@ -102,6 +148,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
 
     changes: Counter = Counter()
     log: dict[str, list] = defaultdict(list)
+    events: list[dict] = []      # before/after change events (utils/changelog.py)
 
     # ---------------------------------------------------- 1-3: names
     rename: dict[str, str | None] = {}           # old name -> new name (None = removed)
@@ -115,6 +162,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             rename[name] = None
             changes["leakage_removed"] += 1
             log["leakage_removed"].append(leak)
+            events.append(change("leakage_removed", leak, target=class_target(name), before=name))
             continue
         parts = split_composite(name, gazetteer)
         if parts:
@@ -122,12 +170,42 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             rename[name] = None
             changes["composite_split"] += 1
             log["composite_split"].append(f"{name} -> {parts}")
+            events.append(change("composite_split", name, target=class_target(name),
+                                 before=name, after=parts))
             continue
         hit = gazetteer.lookup(name)
         if hit and hit.name != name:
             rename[name] = hit.name
             changes["renamed_to_gazetteer"] += 1
             log["renamed_to_gazetteer"].append(f"{name} -> {hit.name}")
+            events.append(change("renamed_to_gazetteer", name, target=class_target(name),
+                                 before=name, after=hit.name))
+
+    # same entity under several spellings (utils/entity_identity.py): the pairs with
+    # an automatic signal are merged now, the others become candidates for a person
+    decisions = link_decisions(curation)
+    info: dict[str, dict] = {}
+    for cls in _dicts(merged.get("classes")):
+        name = cls.get("name")
+        if not isinstance(name, str) or rename.get(name, name) is None:
+            continue
+        current = rename.get(name) or name
+        if current not in info:
+            info[current] = concept_info(current, cls, gazetteer, links, decisions)
+    keep_distinct = [d["entities"] for d in curation if d.get("type") == "keep_distinct" and d.get("entities")]
+    identity_merges, identity_pairs = find_identities(list(info.values()), gazetteer, keep_distinct)
+    for m in identity_merges:
+        code = "entities_merged_by_id" if "strong_id" in m["signals"] else "entities_merged_by_variant"
+        for member in m["members"]:
+            if member == m["into"]:
+                continue
+            for original, now in list(rename.items()) + [(member, member)]:
+                if (now or original) == member:
+                    rename[original] = m["into"]
+            changes[code] += 1
+            log[code].append(f"{member} -> {m['into']} ({', '.join(m['signals'])})")
+            events.append(change(code, ", ".join(m["signals"]), actor="merger", target=class_target(member),
+                                 before=member, after=m["into"]))
 
     # curated merges: every listed name is renamed to the target
     for d in curation:
@@ -136,6 +214,9 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                 if n != d["into"]:
                     rename[n] = d["into"]
                     changes["curated_merge"] += 1
+                    events.append(change("curated_merge", str(d.get("id") or d.get("rationale") or ""),
+                                         actor="human", target=class_target(n),
+                                         before=n, after=d["into"]))
 
     def resolve(name: Any) -> str | None:
         if not isinstance(name, str) or not name.strip():
@@ -161,9 +242,11 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             continue
         e = entities.setdefault(target, {"name": target, "descriptions": [], "support": {},
                                          "type_votes": Counter(), "is_a_votes": Counter(),
-                                         "kind_votes": Counter(), "variants": [], "sources": set()})
+                                         "kind_votes": Counter(), "variants": [], "sources": set(),
+                                         "provenance": []})
         e["variants"].append(cls["name"])
         e["sources"].update(cls.get("sources") or [])
+        e["provenance"] = merge_evidence(e["provenance"], evidence_of(cls), MAX_EVIDENCE)
         sup = _support(cls)
         e["support"] = _add_support(e["support"], sup)
         weight = sup.get("chunks", 1)
@@ -202,6 +285,8 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
         if declared_type and declared_type != t["type"]:
             changes["retyped"] += 1
             log["retyped"].append(f"{name}: {declared_type} -> {t['type']} ({t['type_source']})")
+            events.append(change("retyped", str(t["type_source"]), target=class_target(name) + ".type",
+                                 before=declared_type, after=t["type"]))
         if declared_kind != t["kind"]:
             changes[f"kind_set_{t['kind']}"] += 1
         if t["kind_confidence"] == "low" and t["kind"] == "individual":
@@ -220,6 +305,7 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
     for d in curation:
         if d.get("type") == "set_typing" and d.get("entity") in typed:
             t = typed[d["entity"]]
+            before = {k: t.get(k) for k in ("type", "is_a", "kind")}
             if d.get("is_a") in vocab.upper:
                 t["is_a"], t["type"] = d["is_a"], vocab.core_type_of(d["is_a"])
             elif d.get("type_value") in vocab.core_types:
@@ -228,6 +314,9 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                 t["kind"] = d["kind"]
             t["type_source"], t["kind_confidence"] = "curated", "high"
             changes["curated_typing"] += 1
+            events.append(change("curated_typing", str(d.get("id") or ""), actor="human",
+                                 target=class_target(d["entity"]), before=before,
+                                 after={k: t.get(k) for k in ("type", "is_a", "kind")}))
 
     # ---------------------------------------------------- 6: rules
     rules: dict[str, dict[tuple, dict]] = {k: {} for k in RULE_KINDS}
@@ -249,6 +338,8 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             for c in _dicts(rule.get("constraints")):
                 sc = vocab.structure_constraint(c)
                 if sc:
+                    if evidence_of(c):
+                        sc["provenance"] = evidence_of(c)
                     constraints.append(sc)
                     if "left_operand" not in c:
                         changes["constraint_structured"] += 1
@@ -263,14 +354,29 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                     changes["rule_merged"] += 1
                 entry["support"] = _add_support(entry["support"], _support(rule))
                 entry.setdefault("sources", set()).update(rule.get("sources") or [])
+                entry["provenance"] = merge_evidence(entry.get("provenance", []), evidence_of(rule),
+                                                     MAX_EVIDENCE)
                 if rule.get("provision"):
                     entry.setdefault("provision", rule["provision"])
-                seen = {(c["left_operand"], c["operator"], c["right_operand"]) for c in entry["constraints"]}
+                # every label / provision of rules that became identical is kept
+                for field, values in (("action_labels", rule.get("action_labels") or [rule.get("action_label")]),
+                                      ("provisions", rule.get("provisions") or [rule.get("provision")])):
+                    for v in values:
+                        if v and v not in entry.setdefault(field, []):
+                            entry[field].append(v)
+                by_key = {(c["left_operand"], c["operator"], c["right_operand"]): c
+                          for c in entry["constraints"]}
                 for c in constraints:
                     k = (c["left_operand"], c["operator"], c["right_operand"])
-                    if k not in seen:
+                    if k in by_key:
+                        merged_prov = merge_evidence(by_key[k].get("provenance", []),
+                                                     c.get("provenance", []), MAX_EVIDENCE)
+                        if merged_prov:
+                            by_key[k]["provenance"] = merged_prov
+                    else:
+                        c = dict(c)
                         entry["constraints"].append(c)
-                        seen.add(k)
+                        by_key[k] = c
 
     # ---------------------------------------------------- relations
     relationships: dict[tuple, dict] = {}
@@ -331,8 +437,14 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
         for k in ("iri", "member_state", "related_individual", "wikidata"):
             if t.get(k) is not None:
                 record[k] = t[k]
-        if len(e["variants"]) > 1:
+        if len(e["variants"]) > 1 or set(e["variants"]) - {name}:     # merged or renamed
             record["merged_from"] = sorted(set(e["variants"]))
+        if e.get("provenance"):
+            record["provenance"] = e["provenance"]
+        linked = apply_links(record, links, decisions)
+        if linked:
+            changes["concept_linked"] += 1
+            events.extend(linked)
         if t["kind"] == "individual":
             record["instance_of"] = record.pop("is_a")
             individuals.append(record)
@@ -340,8 +452,14 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             docs = int(record["support"].get("documents", 0))
             if name in demoted:
                 record["status"] = "candidate"
+                events.append(change("curated_demote", name, actor="human",
+                                     target=class_target(name) + ".status", after="candidate"))
             elif name in promoted or docs >= min_documents_for_class:
                 record["status"] = "accepted"
+                if name in promoted and docs < min_documents_for_class:
+                    events.append(change("curated_promote", name, actor="human",
+                                         target=class_target(name) + ".status",
+                                         before="candidate", after="accepted"))
             else:
                 record["status"] = "candidate"
                 if docs == min_documents_for_class - 1:
@@ -362,7 +480,11 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             rid = rule_id(k, r)
             if rid in removed_rules:
                 changes["curated_rule_removed"] += 1
+                events.append(change("curated_rule_removed", rid, actor="human",
+                                     target=f"rights_model.{k}[{rid}]",
+                                     before={k2: r.get(k2) for k2 in ("action", "party", "asset")}))
                 continue
+            r = {k: v for k, v in r.items() if k not in ("action_labels", "provisions") or len(v) > 1}
             out.append({**r, "id": rid, "sources": sorted(r.get("sources") or [])})
         rights_model[k] = out
 
@@ -401,12 +523,21 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
         "example_instances": examples,
     }
 
+    events.extend(assign_review_status(refined, chunk_reviews, curation, layers))
+    rules_of: Counter = Counter()
+    for rs in rights_model.values():
+        for r in rs:
+            rules_of[r["party"]] += 1
+            if r.get("asset"):
+                rules_of[r["asset"]] += 1
+    clusters = candidate_clusters(identity_pairs, info, rename, rules_of)
     consistency = check_consistency(refined)
     if linker:
         linker.save()
     report = {
         "changes": dict(changes),
         "change_log": {k: v for k, v in log.items()},
+        "events": stamp(events, stage="refinement"),
         "consistency_issues": consistency,
         "review_queue": review_queue,
         "curation_applied": len(curation),
@@ -416,6 +547,10 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                    "candidate_classes": sum(1 for c in classes if c.get("status") == "candidate"),
                    "relationships": len(relationships),
                    **{k: len(v) for k, v in rights_model.items()}},
+        "layers": {"mode": layers, **layer_counts(refined)},
+        "identity": {"merged": identity_merges, "candidates": clusters,
+                     "counts": {"merged": len(identity_merges), "candidate_clusters": len(clusters),
+                                "candidate_pairs": sum(len(c["pairs"]) for c in clusters)}},
     }
     return refined, report
 

@@ -7,6 +7,9 @@
 ontology_export:
   # input: the catalog dataset `refined_ontology`
   turtle_path: data/07_model_output/eurlex_odrl_ontology.ttl
+  # unreviewed layer (owl:imports the core): elements only from chunks that did not
+  # pass review; its SHACL results are reported in the summary, they never fail the run
+  unreviewed_turtle_path: data/07_model_output/eurlex_odrl_ontology_unreviewed.ttl
   shacl_report_path: data/08_reporting/shacl_report.ttl
   summary_path: data/08_reporting/ontology_export_summary.json
   # Persistent namespace for the project's IRIs (w3id.org). The redirect rules

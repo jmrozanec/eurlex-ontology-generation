@@ -21,6 +21,14 @@ Rules
 Relationships
   eo:<relation> object-property assertions. When an endpoint is a class this
   relies on OWL 2 punning (allowed in OWL 2 DL).
+Provenance
+  Every class, individual, rule and constraint links with prov:wasDerivedFrom
+  to eo:TextEvidence nodes (ev: namespace), one per quoted span: dct:source is
+  the CELEX resource of the act, eo:chunkId / eo:section / eo:article /
+  eo:paragraph / eo:recital locate it, and W3C Web Annotation selectors hold the
+  quote (oa:TextQuoteSelector) and the character offsets in the act text of the
+  project corpus (oa:TextPositionSelector). eo:extractionMatch tells how the
+  span was found (exact, normalized, fuzzy, inferred; see utils/provenance.py).
 
 Every entity also carries eo:entityKind ("class"/"individual") and eo:coreType
 literals, which the SHACL shapes use as targets.
@@ -34,10 +42,14 @@ from typing import Any
 from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import DCTERMS, OWL, RDF, RDFS, SKOS, XSD
 
+from .review_layers import verdict_text
 from .vocabulary import Vocabulary, load_vocabulary, parse_date
 
 ODRL = Namespace("http://www.w3.org/ns/odrl/2/")
 WD = Namespace("http://www.wikidata.org/entity/")
+PROV = Namespace("http://www.w3.org/ns/prov#")
+OA = Namespace("http://www.w3.org/ns/oa#")
+CELLAR_CELEX = "http://publications.europa.eu/resource/celex/"
 EU_CURRENCY = Namespace("http://publications.europa.eu/resource/authority/currency/")
 DEFAULT_BASE_IRI = "https://w3id.org/eurlex-odrl/"
 ONTOLOGY_VERSION = "0.1.0"
@@ -58,7 +70,46 @@ RULE_LINK = {"permissions": ODRL.permission, "prohibitions": ODRL.prohibition, "
 def namespaces(base_iri: str = DEFAULT_BASE_IRI) -> dict[str, Namespace]:
     base = base_iri if base_iri.endswith(("/", "#")) else base_iri + "/"
     return {"eo": Namespace(base + "ontology#"), "ent": Namespace(base + "entity/"),
-            "act": Namespace(base + "action/"), "pol": Namespace(base + "policy/")}
+            "act": Namespace(base + "action/"), "pol": Namespace(base + "policy/"),
+            "ev": Namespace(base + "evidence/")}
+
+
+def add_evidence(g: Graph, ns: dict, node, items: Any) -> int:
+    """prov:wasDerivedFrom links from `node` to one eo:TextEvidence per item."""
+    eo, ev = ns["eo"], ns["ev"]
+    n = 0
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or not item.get("quote"):
+            continue
+        key = "|".join(str(item.get(k) or "") for k in ("celex", "chunk_id", "start", "end", "quote"))
+        e = ev[hashlib.sha1(key.encode()).hexdigest()[:16]]
+        g.add((node, PROV.wasDerivedFrom, e))
+        n += 1
+        if (e, RDF.type, eo.TextEvidence) in g:
+            continue
+        g.add((e, RDF.type, eo.TextEvidence))
+        g.add((e, RDF.type, PROV.Entity))
+        if item.get("celex"):
+            g.add((e, DCTERMS.source, URIRef(CELLAR_CELEX + str(item["celex"]))))
+            g.add((e, eo.celex, Literal(str(item["celex"]))))
+        for key_, prop in (("chunk_id", eo.chunkId), ("section", eo.section), ("article", eo.article),
+                           ("match", eo.extractionMatch)):
+            if item.get(key_) is not None:
+                g.add((e, prop, Literal(str(item[key_]))))
+        for key_, prop in (("paragraph", eo.paragraph), ("recital", eo.recital)):
+            if isinstance(item.get(key_), int):
+                g.add((e, prop, Literal(item[key_], datatype=XSD.integer)))
+        quote = BNode()
+        g.add((e, OA.hasSelector, quote))
+        g.add((quote, RDF.type, OA.TextQuoteSelector))
+        g.add((quote, OA.exact, Literal(str(item["quote"]))))
+        if isinstance(item.get("start"), int) and isinstance(item.get("end"), int):
+            pos = BNode()
+            g.add((e, OA.hasSelector, pos))
+            g.add((pos, RDF.type, OA.TextPositionSelector))
+            g.add((pos, OA.start, Literal(item["start"], datatype=XSD.nonNegativeInteger)))
+            g.add((pos, OA.end, Literal(item["end"], datatype=XSD.nonNegativeInteger)))
+    return n
 
 
 def local_name(name: str) -> str:
@@ -124,8 +175,14 @@ def build_tbox(g: Graph, ns: dict, vocab: Vocabulary) -> None:
 
     for p in ("entityKind", "coreType", "supportChunks", "supportDocuments", "supportApprovedChunks",
               "typeSource", "kindConfidence", "actionObject", "actionLabel", "provision",
-              "mergedFrom", "upperClass", "coreClass", "status", "celex", "actType", "year"):
+              "mergedFrom", "upperClass", "coreClass", "status", "celex", "actType", "year",
+              "chunkId", "section", "article", "paragraph", "recital", "extractionMatch",
+              "linkMethod", "linkConfidence", "reviewStatus", "reviewReason"):
         g.add((eo[p], RDF.type, OWL.AnnotationProperty))
+    g.add((eo.TextEvidence, RDF.type, OWL.Class))
+    g.add((eo.TextEvidence, RDFS.label, Literal("Text evidence", lang="en")))
+    g.add((eo.TextEvidence, RDFS.comment, Literal(
+        "A quoted span of a source act that an extracted element rests on.", lang="en")))
     g.add((eo.relatedIndividual, RDF.type, OWL.ObjectProperty))
     g.add((eo.memberState, RDF.type, OWL.DatatypeProperty))
 
@@ -169,20 +226,60 @@ def parse_celex(celex: str) -> dict:
             "label": f"{act_type} {year}/{int(number)}"}
 
 
+def build_layer_header(g: Graph, ns: dict) -> None:
+    """Ontology header of the unreviewed layer: it imports the core ontology."""
+    core = URIRef(str(ns["eo"]).rstrip("#"))
+    layer = URIRef(f"{core}/unreviewed")
+    g.add((layer, RDF.type, OWL.Ontology))
+    g.add((layer, OWL.imports, core))
+    g.add((layer, OWL.versionInfo, Literal(ONTOLOGY_VERSION)))
+    g.add((layer, RDFS.label, Literal("EurLex ODRL ontology - unreviewed layer", lang="en")))
+    g.add((layer, RDFS.comment, Literal(
+        "Elements extracted only from text chunks that did not pass review. They are not part of "
+        "the core ontology until a person promotes them; eo:reviewReason says why each one is out.",
+        lang="en")))
+
+
+def _review(g: Graph, eo: Namespace, node, status: Any) -> None:
+    """eo:reviewStatus, and one eo:reviewReason per chunk that kept the element out."""
+    if not isinstance(status, dict) or not status.get("status"):
+        return
+    g.add((node, eo.reviewStatus, Literal(str(status["status"]))))
+    for chunk in status.get("chunks") or []:
+        if isinstance(chunk, dict):
+            g.add((node, eo.reviewReason, Literal(verdict_text(chunk))))
+
+
 def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
                vocabulary_path: str | None = None,
-               act_metadata: dict | None = None) -> tuple[Graph, dict]:
-    """Return (graph, stats). `refined` is the output of the ontology_refinement pipeline."""
+               act_metadata: dict | None = None,
+               imports: dict | None = None) -> tuple[Graph, dict]:
+    """Return (graph, stats). `refined` is the output of the ontology_refinement pipeline.
+
+    With `imports` (the core ontology), `refined` is the unreviewed layer: the graph
+    gets a header that imports the core instead of the TBox, the core's entities keep
+    their IRIs (they are referenced, not described again), and the layer's rules go
+    to their own policies (pol:unreviewed/act/<CELEX>)."""
     vocab = load_vocabulary(vocabulary_path)
     ns = namespaces(base_iri)
     eo, ent, act, pol = ns["eo"], ns["ent"], ns["act"], ns["pol"]
     g = Graph()
-    for prefix, n in (("eo", eo), ("ent", ent), ("act", act), ("pol", pol), ("odrl", ODRL),
-                      ("owl", OWL), ("skos", SKOS), ("wd", WD), ("dct", DCTERMS)):
+    for prefix, n in (("eo", eo), ("ent", ent), ("act", act), ("pol", pol), ("ev", ns["ev"]),
+                      ("odrl", ODRL), ("owl", OWL), ("skos", SKOS), ("wd", WD), ("dct", DCTERMS),
+                      ("prov", PROV), ("oa", OA)):
         g.bind(prefix, n)
-    build_tbox(g, ns, vocab)
+    if imports is None:
+        build_tbox(g, ns, vocab)
+    else:
+        build_layer_header(g, ns)
     stats = {"classes": 0, "accepted_classes": 0, "candidate_classes": 0, "individuals": 0, "rules": 0,
-             "relationships": 0, "constraints": 0, "policies": 0, "skipped": []}
+             "relationships": 0, "constraints": 0, "policies": 0, "evidence_links": 0,
+             "elements_without_evidence": 0, "eurovoc_links": 0, "skipped": []}
+
+    def evidence(node, obj: dict) -> None:
+        n = add_evidence(g, ns, node, obj.get("provenance"))
+        stats["evidence_links"] += n
+        stats["elements_without_evidence"] += n == 0
     EO = eo
 
     iri_of: dict[str, URIRef] = {}
@@ -197,6 +294,10 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
             used_locals.add(loc)
             iri_of[name] = ent[loc]
         return iri_of[name]
+
+    # the core's IRIs, allocated in the same order as in the core export
+    for e in (imports or {}).get("classes", []) + (imports or {}).get("individuals", []):
+        entity_iri(e["name"])
 
     def describe(node, e: dict, kind: str) -> None:
         g.add((node, RDFS.label, Literal(e["name"].replace("_", " "), lang="en")))
@@ -213,6 +314,20 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
             g.add((node, eo.kindConfidence, Literal(str(e["kind_confidence"]))))
         for variant in e.get("merged_from") or []:
             g.add((node, eo.mergedFrom, Literal(variant)))
+        _review(g, eo, node, e.get("review_status"))
+        evidence(node, e)
+
+    def add_links(node, e: dict) -> None:
+        # EuroVoc / EU authority concept from scripts/link_concepts.py, with how it was found
+        ev = e.get("eurovoc") or {}
+        if ev.get("id"):
+            prop = SKOS.closeMatch if ev.get("relation") == "close" else SKOS.exactMatch
+            g.add((node, prop, URIRef(ev["id"])))
+            stats["eurovoc_links"] += 1
+        for target, method in (e.get("link_method") or {}).items():
+            g.add((node, eo.linkMethod, Literal(f"{target}:{method}")))
+        if e.get("link_confidence"):
+            g.add((node, eo.linkConfidence, Literal(str(e["link_confidence"]))))
 
     for c in refined.get("classes", []):
         node = entity_iri(c["name"])
@@ -220,6 +335,14 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
         if c.get("is_a") in vocab.upper:
             g.add((node, RDFS.subClassOf, eo[c["is_a"]]))
         describe(node, c, "class")
+        # a class is not the same thing as a Wikidata item / authority concept:
+        # skos:exactMatch (mapping), not owl:sameAs (identity, used for individuals)
+        if c.get("wikidata"):
+            close = c.get("wikidata_relation") == "close"
+            g.add((node, SKOS.closeMatch if close else SKOS.exactMatch, WD[c["wikidata"]]))
+        if c.get("iri"):
+            g.add((node, SKOS.exactMatch, URIRef(c["iri"])))
+        add_links(node, c)
         status = c.get("status") or "accepted"
         g.add((node, eo.status, Literal(status)))
         stats["classes"] += 1
@@ -232,9 +355,12 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
             g.add((node, RDF.type, eo[i["instance_of"]]))
         describe(node, i, "individual")
         if i.get("wikidata"):
-            g.add((node, OWL.sameAs, WD[i["wikidata"]]))
+            # identity only for an exact link; a close one is a mapping
+            close = i.get("wikidata_relation") == "close"
+            g.add((node, SKOS.closeMatch if close else OWL.sameAs, WD[i["wikidata"]]))
         if i.get("iri"):
             g.add((node, SKOS.exactMatch, URIRef(i["iri"])))
+        add_links(node, i)
         if i.get("member_state") is not None:
             g.add((node, eo.memberState, Literal(bool(i["member_state"]))))
         stats["individuals"] += 1
@@ -259,13 +385,14 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
     # One odrl:Set per legal act (CELEX): a rule belongs to every act it was
     # extracted from. Rules without provenance go to an explicit fallback set.
     policies: dict[str, URIRef] = {}
+    layer_prefix = "" if imports is None else "unreviewed/"
 
     def policy_for(celex: str | None) -> URIRef:
         key = celex or "unattributed"
         if key not in policies:
             # CELEX numbers are already IRI-safe (32018D1859); keep them verbatim
             segment = celex if celex and re.fullmatch(r"[A-Za-z0-9()]+", celex) else local_name(celex or "")
-            node = pol[f"act/{segment}" if celex else "unattributed"]
+            node = pol[layer_prefix + (f"act/{segment}" if celex else "unattributed")]
             policies[key] = node
             g.add((node, RDF.type, ODRL.Set))
             g.add((node, ODRL.uid, node))
@@ -316,7 +443,13 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
                               ("provision", eo.provision)):
                 if r.get(key):
                     g.add((node, prop, Literal(str(r[key]))))
+            # rules merged from several chunks keep every label and provision
+            for key, prop in (("action_labels", eo.actionLabel), ("provisions", eo.provision)):
+                for v in r.get(key) or []:
+                    g.add((node, prop, Literal(str(v))))
             _support(g, eo, node, r.get("support"))
+            _review(g, eo, node, r.get("review_status"))
+            evidence(node, r)
             for c in r.get("constraints") or []:
                 left = c.get("left_operand")
                 if not left:
@@ -336,6 +469,7 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
                 unit = c.get("unit")
                 if unit and re.fullmatch(r"[A-Z]{3}", unit):
                     g.add((cn, ODRL.unit, EU_CURRENCY[unit]))
+                stats["evidence_links"] += add_evidence(g, ns, cn, c.get("provenance"))
                 stats["constraints"] += 1
             stats["rules"] += 1
     stats["triples"] = len(g)

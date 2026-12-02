@@ -10,9 +10,56 @@ ontology_generation:
   batch_id: 0             # Target batch identifier to process from the manifest
   batch_group_size: 1000  # Number of batches that are grouped into the same persistent file
   output_directory: data/04_feature/ontology_candidates
+  removed_items_directory: ${globals:removed_items_directory}
+  repair: ${globals:repair}   # repair instead of delete (conf/base/globals.yml)
   temperature: 0.1        # Controls randomness: lower values (close to 0) make output deterministic
   ontology_domain: ODRL   # Domain of the ontology
   json_mode: true
+  # Ollama's default context (2048-4096 tokens) is smaller than system prompt +
+  # template + chunk, and Ollama truncates the prompt silently. num_predict caps
+  # a runaway structured answer; a failed chunk is retried max_attempts times,
+  # then stored empty with a `generation_failed` event (the batch goes on).
+  num_ctx: 8192
+  num_predict: 3072
+  max_attempts: 2
+
+  # Post-processing in code (utils/ontology_cleanup.py)
+  skip_footnote_chunks: true   # chunks made only of footnotes "(7) ... (OJ L ...)" are not sent to the LLM
+  footnote_threshold: 0.6      # share of the chunk covered by footnotes above which it is skipped
+  cleanup_candidates: true     # drop duplicate/ungrounded rules, fix examples, trim descriptions
+  # Appended to the user prompt for structural chunks of recitals or the preamble
+  # (utils/eurlex_structure.py): they do not bind, so only concepts are extracted.
+  non_binding_note: >-
+    This fragment comes from the {section} of the act, which does not bind:
+    extract classes, relationships and examples, and leave permissions,
+    prohibitions and duties empty.
+
+  # Second, narrow LLM call on article chunks (pipelines/ontology_generation/rules_pass.py):
+  # the sentences that state a permission / prohibition / duty (found in code,
+  # utils/deontic.py) and that the first answer did not cover are listed with their
+  # list name; the model returns only the rights model (constrained to its schema).
+  # Placeholders: {text}, {sentences} and the vocabulary ones; literal braces doubled.
+  rules_pass:
+    enabled: true
+    sections: [article]      # structural section types the pass runs on
+    max_sentences: 12        # sentences sent per chunk
+    system_prompt: |
+      You extract ODRL rules from articles of EU legal acts. You receive an article and a numbered list of its sentences; each sentence is marked with the list it belongs to: [permissions] (a party MAY act), [prohibitions] (a party MUST NOT act) or [duties] (a party MUST act).
+      For each sentence, return the rule(s) it states in that list:
+      - party: who holds the permission, prohibition or duty, named as in the text, CamelCase or snake_case (e.g. Commission, Member_States). In a passive sentence ("the funds may be transferred"), the party is whoever acts if the text names it; otherwise skip the sentence.
+      - action: one canonical verb from: {actions} ("other" if none fits). action_label: the verb and its object with words of the sentence, snake_case (e.g. inform_european_parliament).
+      - asset: what the action applies to, named as in the text, or "".
+      - constraints: conditions stated in the sentence (dates, amounts, periods), left_operand from: {left_operands}; operator from: {operators}; right_operand copied from the text.
+      - evidence: the sentence copied verbatim.
+      Skip a sentence that names no party or no action. Never invent parties, dates or amounts. Each rule once.
+    user_prompt_template: |
+      Article:
+      {text}
+
+      Sentences that state a rule (list in brackets):
+      {sentences}
+
+      Return ONLY a JSON object {{"permissions": [...], "prohibitions": [...], "duties": [...]}}; each rule is {{"action", "action_label", "party", "assigner", "asset", "provision", "constraints", "evidence"}}.
 
   # Grammar-constrained decoding: pass the full JSON schema (built from
   # src/eurlex_ontology_generation/resources/vocabulary.yml) to Ollama's `format`
@@ -36,10 +83,12 @@ ontology_generation:
 
     Your task is to analyze legal text fragments from EUR-Lex and extract a machine-readable ontology aligned with ODRL.
 
-    ODRL RULES (rights_model):
-    - permissions: actions a party MAY perform.
-    - prohibitions: actions a party MUST NOT perform.
-    - duties: actions a party MUST perform.
+    ODRL RULES (rights_model). Read every sentence of an article and file it by its verb:
+    - permissions: actions a party MAY perform ("may", "is entitled to", "is authorised to").
+    - prohibitions: actions a party MUST NOT perform ("shall not", "may not", "must not", "is prohibited").
+    - duties: actions a party MUST perform ("shall", "must", "is required to").
+    "shall not" is a prohibition, never a duty. One sentence can state several rules (e.g. "X shall inform Y and may suspend Z": a duty and a permission).
+    Sentences about entry into force, the date of application or the addressees are not rules.
     Each rule has an action, a party (who holds the permission/prohibition/duty), optionally an assigner (who grants or imposes it), an asset (what the action applies to) and constraints.
     Permission, Prohibition, Duty, Constraint, Policy, Assignee and Target are ODRL structure: NEVER create classes with these words in their name (no "AuditDuty", no "AccessPermissionTarget"). Express them as rules instead.
 
@@ -58,49 +107,62 @@ ontology_generation:
 
     RELATIONSHIPS. "relation" is one of: {relations}. Use the active direction (A funds B, not B funded_by A).
 
+    SECTION. The fragment starts with a line "§ <section>" naming the part of the act it comes from: Preamble, Recitals (n)-(m), Article N(p), Annex. Set provision accordingly: article for Article, recital for Recitals, annex for Annex, other for Preamble.
+
     RECITALS. Numbered paragraphs after "Whereas:" are recitals: they explain, they do not bind. Do NOT extract duties or prohibitions from recitals. If you extract a rule from a recital, set provision to "recital".
 
     GROUNDING.
     1. Extract only rights, prohibitions and duties explicitly stated in the fragment.
     2. Do not invent facts, parties, dates, amounts or currencies not present in the text.
-    3. Example instances must quote the text exactly.
+    3. Example instances must quote the text exactly: example_value and source_context are copied verbatim from the fragment. If you are not sure, omit the example.
+    4. action_label: every word of it (e.g. provide_financial_contribution) must be a word of the fragment or a plain inflection of one.
+    5. evidence: for every class and every rule, copy verbatim the words of the fragment it comes from (at most one sentence). Do not paraphrase; it is checked against the text.
+
+    EMPTY RESULTS ARE VALID.
+    - Many fragments contain no rule at all (definitions, citations, footnotes, lists of references, recitals). For those return empty permissions, prohibitions and duties.
+    - List each rule ONCE. Never repeat the same rule or the same sentence.
+    - The JSON below is a TEMPLATE: the <...> placeholders show the shape only. NEVER copy names, actions, dates or amounts from it.
+
+    DESCRIPTIONS. Every description is ONE sentence of at most 200 characters, complete, grounded in the fragment.
 
   # Contains the text of the document, each chunk will produce a different prompt
   user_prompt_template: |
     Analyze the following EUR-Lex legal text fragment and extract an ODRL-aligned ontology.
 
-    Return ONLY a single valid JSON object with this structure (values are illustrative):
+    Return ONLY a single valid JSON object with this structure (a template: replace every <...>; constraints and rule lists may be empty):
 
     {{
-      "ontology_name": "ShortUniqueName",
-      "description": "Short explanation of this ontology's coverage",
+      "ontology_name": "<ShortUniqueName>",
+      "description": "<one sentence, max 200 characters>",
       "odrl_alignment": {{
         "core_entities": ["Asset", "Party", "Permission", "Prohibition", "Duty", "Constraint"],
-        "extensions": ["NameOfEachLegal_extensionClass"]
+        "extensions": ["<each Legal_extension class name>"]
       }},
       "classes": [
-        {{"name": "European_Commission", "type": "Party", "is_a": "EUInstitution", "kind": "individual", "description": "Definition grounded in the text"}},
-        {{"name": "FinancialContribution", "type": "Asset", "is_a": "FinancialInstrument", "kind": "class", "description": "Definition grounded in the text"}}
+        {{"name": "<Name_from_the_text>", "type": "<Party|Asset|Legal_extension>", "is_a": "<parent from the upper ontology>", "kind": "<individual|class>", "description": "<one sentence from the text>", "evidence": "<words of the text naming it, copied verbatim>"}}
       ],
       "relationships": [
-        {{"source": "ClassOrIndividualA", "relation": "funds", "target": "ClassOrIndividualB", "description": "Relationship description"}}
+        {{"source": "<ClassA>", "relation": "<relation from the list>", "target": "<ClassB>", "description": "<short>"}}
       ],
       "rights_model": {{
         "permissions": [
-          {{"action": "provide", "action_label": "provide_financial_contribution", "party": "PartyName", "assigner": "", "asset": "AssetName", "provision": "article",
-            "constraints": [{{"left_operand": "payAmount", "operator": "lteq", "right_operand": "50000000", "unit": "EUR"}}]}}
+          {{"action": "<canonical action>", "action_label": "<verb_object_after_MAY>", "party": "<ClassName of who MAY act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|recital|annex>",
+            "constraints": [], "evidence": "<the sentence with 'may', copied verbatim>"}}
         ],
-        "prohibitions": [],
+        "prohibitions": [
+          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL_NOT>", "party": "<ClassName of who MUST NOT act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|annex>",
+            "constraints": [], "evidence": "<the sentence with 'shall not', copied verbatim>"}}
+        ],
         "duties": [
-          {{"action": "submit", "action_label": "submit_application", "party": "PartyName", "assigner": "", "asset": "AssetName", "provision": "article",
-            "constraints": [{{"left_operand": "dateTime", "operator": "lteq", "right_operand": "2019-12-31", "unit": ""}}]}}
+          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL>", "party": "<ClassName of who MUST act>", "assigner": "", "asset": "<ClassName>", "provision": "<article|annex>",
+            "constraints": [], "evidence": "<the sentence with 'shall', copied verbatim>"}}
         ]
       }},
       "legal_patterns": [
-        {{"pattern_name": "PatternName", "description": "Description of the legal interaction", "entities_involved": ["Entity1", "Entity2"]}}
+        {{"pattern_name": "<PatternName>", "description": "<one sentence>", "entities_involved": ["<Class1>", "<Class2>"]}}
       ],
       "example_instances": [
-        {{"entity": "EntityName", "example_value": "Short value copied from the text", "source_context": "The sentence it comes from, copied from the text"}}
+        {{"entity": "<ClassName>", "example_value": "<short value copied verbatim from the text>", "source_context": "<the sentence copied verbatim from the text>"}}
       ]
     }}
 

@@ -1,12 +1,17 @@
 import json
 from pathlib import Path
+from typing import Annotated
 
 import pandas as pd
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from ...utils.llm_client import llm_chat, run_parallel
 from ...utils.persist import append_dedup_csv
+from ...utils.provenance import strip_provenance
 from .ontology_checks import (
+    apply_declined_rules,
+    build_to_add,
+    check_to_add,
     compute_scores,
     count_warnings,
     filter_missing_concepts,
@@ -16,26 +21,39 @@ from .ontology_checks import (
     verify_weaknesses,
 )
 
+# Upper bounds that make the grammar-constrained answer finite (as in
+# utils/ontology_schema.py). Without them the judge can stay inside one list or string
+# until num_predict runs out, and at temperature 0 it does so again on every retry
+# (chunk 32016D2371_5, phase 3 of the second feedback). The bounds are well above what
+# the reviews of batches 46-53 used (at most 3 strengths, 9 weaknesses, 6 missing
+# concepts; strings under 900 characters).
+Short = Annotated[str, StringConstraints(max_length=200)]
+Sentence = Annotated[str, StringConstraints(max_length=300)]
+Path_ = Annotated[str, StringConstraints(max_length=120)]
+Quote = Annotated[str, StringConstraints(max_length=900)]
+Fix = Annotated[str, StringConstraints(max_length=700)]
+MAX_ITEMS = 10
+
 
 # Schema representing a single identified weakness in the candidate ontology
 class Weakness(BaseModel):
-    claim: str = Field(
+    claim: Sentence = Field(
         description="One-sentence description of the problem."
     )
-    json_path: str = Field(
+    json_path: Path_ = Field(
         description=(
             "Dot path in the candidate ontology where the problem is, e.g. "
             "'rights_model.duties' or 'classes[0].type'. Empty string if it "
             "concerns only the source text."
         )
     )
-    quote: str = Field(
+    quote: Quote = Field(
         description=(
             "Exact quote copied verbatim from the source text or from the "
             "candidate ontology that supports the claim."
         )
     )
-    suggested_fix: str = Field(
+    suggested_fix: Fix = Field(
         description="Concrete change to the ontology that would fix this problem."
     )
 
@@ -44,11 +62,11 @@ class Weakness(BaseModel):
 class Review(BaseModel):
     overall_score: int = Field(ge=1, le=5)
     odrl_compliance: int = Field(ge=1, le=5)
-    strengths: list[str]
-    weaknesses: list[Weakness]
-    missing_concepts: list[str]
-    unsupported_concepts: list[str]
-    hallucinations: list[str]
+    strengths: list[Sentence] = Field(max_length=5)
+    weaknesses: list[Weakness] = Field(max_length=MAX_ITEMS)
+    missing_concepts: list[Short] = Field(max_length=MAX_ITEMS)
+    unsupported_concepts: list[Short] = Field(max_length=MAX_ITEMS)
+    hallucinations: list[Short] = Field(max_length=MAX_ITEMS)
 
 
 # Calculate the persistent group identifier for a batch
@@ -184,9 +202,13 @@ def _call_judge(
     is_local = backend.get("provider", "ollama") == "ollama"
 
     for attempt in range(max_retries + 1):
+        # at temperature 0 a different seed repeats the same output: a runaway answer
+        # (done_reason=length) comes back identical. Warm up a little on every retry,
+        # as the revision does.
+        attempt_temperature = temperature if attempt == 0 else min(temperature + 0.3 * attempt, 0.9)
         try:
             response = llm_chat(
-                backend, model, system_prompt, user_prompt, temperature,
+                backend, model, system_prompt, user_prompt, attempt_temperature,
                 schema_model=Review,
                 seed=seed + attempt,
                 num_ctx=num_ctx,
@@ -245,12 +267,17 @@ def _build_review(
     # the LLM's opinion, which is kept only for reference.
     overall_score, odrl_compliance = compute_scores(findings, len(grounded), count_by)
 
+    # Warnings whose code is listed in blocking_codes block approval on their own
+    # (e.g. a duty taken from a recital, a value not in the text, a missed rule).
+    blocking = sorted({f["code"] for f in findings
+                       if f["severity"] != "info" and f["code"] in set(thresholds.get("blocking_codes") or [])})
     approved = (
         overall_score >= thresholds["min_overall_score"]
         and odrl_compliance >= thresholds["min_odrl_compliance"]
         and len(grounded) <= thresholds["max_verified_weaknesses"]
         and n_warnings <= thresholds["max_warnings"]
         and not errors
+        and not blocking
     )
 
     # Amendments come only from automatic findings and grounded weaknesses,
@@ -280,6 +307,7 @@ def _build_review(
     # regenerated than patched.
     recommended_action = "regenerate" if errors else "patch"
 
+    missing = filter_missing_concepts(review.missing_concepts, onto, chunk_text)
     review_dict = {
         "status": "ok",
         "overall_score": overall_score,
@@ -287,12 +315,13 @@ def _build_review(
         "llm_overall_score": review.overall_score,
         "llm_odrl_compliance": review.odrl_compliance,
         "json_valid": True,
+        "blocking_findings": blocking,
         "strengths": review.strengths,
         "weaknesses": grounded,
         "discarded_weaknesses": discarded,
-        "missing_concepts": filter_missing_concepts(
-            review.missing_concepts, onto, chunk_text
-        ),
+        "missing_concepts": missing,
+        # what the revision must add, checked again after it (missing_not_addressed)
+        "to_add": build_to_add(missing, grounded, findings, chunk_text),
         "unsupported_concepts": filter_ungrounded_terms(
             review.unsupported_concepts, ontology_json, chunk_text
         ),
@@ -311,6 +340,60 @@ def _build_review(
     }
 
     return review_dict, approved
+
+
+def _json_list(value) -> list:
+    if isinstance(value, list):
+        return value
+    try:
+        data = json.loads(value) if isinstance(value, str) and value.strip() else []
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _json_dict(value) -> dict:
+    try:
+        data = json.loads(value) if isinstance(value, str) else value
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def same_content(a, b) -> bool:
+    """Same ontology, ignoring provenance fields (re-located after each step)."""
+    try:
+        da = strip_provenance(json.loads(a) if isinstance(a, str) else a)
+        db = strip_provenance(json.loads(b) if isinstance(b, str) else b)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return json.dumps(da, sort_keys=True, ensure_ascii=False) == json.dumps(db, sort_keys=True, ensure_ascii=False)
+
+
+def rows_of_round(rows: pd.DataFrame, review_round: int) -> pd.DataFrame:
+    """The revisions of `review_round` (revisions are stored per chunk and round);
+    files from before that change have no round column: their rows are kept."""
+    if "round" not in rows.columns:
+        return rows.reset_index(drop=True)
+    r = rows["round"].fillna(0).astype(int)
+    selected = rows[r == review_round]
+    if selected.empty:      # older file: one row per chunk, latest round
+        selected = rows.assign(_r=r).sort_values("_r").drop_duplicates("chunk_id", keep="last").drop(columns="_r")
+    return selected.reset_index(drop=True)
+
+
+def previous_reviews(batch_id: int, batch_group_size: int, reviews_directory: str,
+                     review_round: int) -> dict[str, dict]:
+    """chunk_id -> review row of `review_round` for this batch ({} if none)."""
+    path = Path(reviews_directory) / f"part_{get_batch_group_id(batch_id, batch_group_size):03d}.csv"
+    if not path.exists() or review_round < 0:
+        return {}
+    reviews = pd.read_csv(path, encoding="utf-8")
+    if "round" not in reviews.columns:
+        reviews["round"] = 0
+    reviews = reviews[(reviews["batch_id"] == batch_id)
+                      & (reviews["round"].fillna(0).astype(int) == review_round)]
+    return {r["chunk_id"]: r.to_dict() for _, r in reviews.iterrows()}
 
 
 # Executes deterministic checks and LLM judge reviews on candidate ontologies in parallel
@@ -332,22 +415,31 @@ def review_ontologies(
     review_round: int = 0,
     source: str = "candidates",
     revisions_directory: str | None = None,
+    reviews_directory: str | None = None,
 ) -> pd.DataFrame:
     """Review one batch.
 
     round 0 reviews the generator's candidates (source='candidates').
-    round >= 1 re-reviews the latest revisions (source='revisions'), which
+    round >= 1 re-reviews the revisions of that round (source='revisions'), which
     closes the loop: a revision is only trusted once it has been reviewed.
+
+    A revision identical to the ontology reviewed in the previous round (same
+    content, provenance aside) is not sent to the LLM judge again: the previous
+    review is reused (`reused_unchanged`). If it was not approved, the chunk is
+    `stalled`: another round would not change it, so it is not revised again.
     """
+    previous: dict[str, dict] = {}
     if source == "revisions":
         if not revisions_directory:
             raise ValueError("revisions_directory is required when source='revisions'.")
-        ontology_candidates = load_ontology_candidates(
+        ontology_candidates = rows_of_round(load_ontology_candidates(
             batch_id=batch_id,
             batch_group_size=batch_group_size,
             candidates_directory=revisions_directory,
-        )
+        ), review_round)
         source_chunks = None          # revisions carry their own source text
+        if reviews_directory:
+            previous = previous_reviews(batch_id, batch_group_size, reviews_directory, review_round - 1)
     else:
         ontology_candidates = load_ontology_candidates(
             batch_id=batch_id,
@@ -362,6 +454,7 @@ def review_ontologies(
 
     # Helper closure to evaluate deterministic checks and LLM judge for a single candidate
     def _review_row(row) -> dict:
+        segments = row.get("segments") if isinstance(row.get("segments"), str) else None
         if source_chunks is None:
             chunk_text = "" if pd.isna(row.get("text")) else str(row["text"])
         else:
@@ -369,11 +462,41 @@ def review_ontologies(
             if matching_chunks.empty:
                 raise ValueError(f"Source chunk not found for chunk_id {row['chunk_id']}.")
             chunk = matching_chunks.iloc[0]
-            chunk_text = "" if pd.isna(chunk["chunk_text"]) else str(chunk["chunk_text"])
+            chunk_text = "" if pd.isna(chunk["chunk_text"]) else str(chunk["chunk_text"]).replace("\r\n", "\n")
+            if segments is None and isinstance(chunk.get("segments"), str):
+                segments = chunk["segments"]
         ontology_json = row["ontology"]
+        to_add = _json_list(row.get("to_add"))
+        # the reviser's outcome for each to_add item (revisions only); carried to the
+        # next revision so that a declined item is not asked again
+        resolution = _json_list(row.get("to_add_resolution"))
 
-        # Run deterministic rule checks on candidate JSON
+        # Unchanged since the last review: reuse it instead of asking the judge again
+        prev = previous.get(row["chunk_id"])
+        if prev is not None and same_content(prev["ontology"], ontology_json):
+            prev_approved = str(prev.get("approved")).strip().lower() == "true"
+            review_dict = _json_dict(prev.get("review"))
+            review_dict.update(reused_from_round=int(prev["round"]), stalled=not prev_approved)
+            return {
+                "batch_id": batch_id, "chunk_id": row["chunk_id"], "round": review_round,
+                "CELEX": row["CELEX"], "text": chunk_text, "ontology": ontology_json,
+                "review": json.dumps(review_dict, ensure_ascii=False),
+                "status": "reused_unchanged" if prev_approved else "stalled",
+                "error_reason": None, "automatic_checks": prev.get("automatic_checks"),
+                "approved": prev_approved, "revision_required": False,
+                "segments": segments, "to_add": json.dumps(review_dict.get("to_add") or [], ensure_ascii=False),
+                "to_add_resolution": json.dumps(resolution or _json_list(prev.get("to_add_resolution")),
+                                                ensure_ascii=False),
+            }
+
+        # Run deterministic rule checks on candidate JSON; after a revision, also
+        # check that what the review asked to add was added
         onto, findings = run_deterministic_checks(ontology_json, chunk_text)
+        if onto is not None:
+            # sentences declined with an accepted reason no longer block (missing_declined)
+            findings = apply_declined_rules(findings, resolution)
+            if to_add:
+                findings += check_to_add(onto, to_add, resolution)
 
         status = "ok"
         error_reason = None
@@ -394,7 +517,7 @@ def review_ontologies(
             # Format user prompt for judge
             user_prompt = user_prompt_template.format(
                 text=chunk_text,
-                ontology=ontology_json,
+                ontology=strip_provenance(ontology_json),   # `source` dicts only cost context
                 automatic_checks=format_findings(findings),
             )
             # Invoke LLM judge
@@ -442,6 +565,9 @@ def review_ontologies(
             "automatic_checks": json.dumps(findings, ensure_ascii=False),
             "approved": approved,
             "revision_required": revision_required,
+            "segments": segments,      # chunk -> act offsets, for the provenance of revisions
+            "to_add": json.dumps(review_dict.get("to_add") or [], ensure_ascii=False),
+            "to_add_resolution": json.dumps(resolution, ensure_ascii=False),
         }
 
     rows = [row for _, row in ontology_candidates.iterrows()]
