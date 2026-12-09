@@ -7,7 +7,8 @@ cue, with the rule kind the cue points to:
   permissions   may, is/are entitled to, is/are allowed/authorised to, can
   duties        shall, must, is/are required/obliged to, has/have to
 
-Cues are checked in that order (`shall not` is a prohibition, not a duty).
+Cues are checked in that order (`shall not` is a prohibition, not a duty), after one
+exception: "shall not apply", which lifts an obligation, is a permission (PR #5 fix 2).
 Sentences that only state formal provisions (entry into force, application
 date, addressees, "shall be binding in its entirety", definitions "shall mean")
 are skipped: they bind nobody to an action.
@@ -25,6 +26,9 @@ import re
 from .provenance import full_sentence_spans, sentence_spans
 
 KIND_OF_CUE = (
+    # "X shall not apply (to Y)" lifts an obligation: a permission, the convention of the
+    # PR #5 prompts (fix 2). Only "shall not" is the cue, so "apply" stays the verb.
+    ("permissions", re.compile(r"\bshall\s+not(?=\s+apply\b)", re.I)),
     ("prohibitions", re.compile(
         r"\b(?:shall|may|must|should)\s+not\b|\b(?:is|are)\s+(?:hereby\s+)?prohibited\b"
         r"|\b(?:is|are)\s+not\s+(?:permitted|allowed|authori[sz]ed)\b|\bno\s+\w+\s+shall\b", re.I)),

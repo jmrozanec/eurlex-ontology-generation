@@ -145,6 +145,11 @@ global_merge_path:
 refined_ontology:
   type: json.JSONDataset
   filepath: data/07_model_output/eurlex_odrl_ontology_refined.json
+  fs_args:
+    open_args_save:
+      encoding: utf-8
+    open_args_load:
+      encoding: utf-8
   save_args:
     indent: 2
     ensure_ascii: false
@@ -154,6 +159,11 @@ refined_ontology:
 unreviewed_ontology:
   type: json.JSONDataset
   filepath: data/07_model_output/eurlex_odrl_ontology_unreviewed.json
+  fs_args:
+    open_args_save:
+      encoding: utf-8
+    open_args_load:
+      encoding: utf-8
   save_args:
     indent: 2
     ensure_ascii: false
@@ -161,6 +171,11 @@ unreviewed_ontology:
 refinement_report:
   type: json.JSONDataset
   filepath: data/08_reporting/ontology_refinement_report.json
+  fs_args:
+    open_args_save:
+      encoding: utf-8
+    open_args_load:
+      encoding: utf-8
   save_args:
     indent: 2
     ensure_ascii: false
@@ -170,6 +185,11 @@ refinement_report:
 entity_candidates:
   type: json.JSONDataset
   filepath: data/08_reporting/entity_candidates.json
+  fs_args:
+    open_args_save:
+      encoding: utf-8
+    open_args_load:
+      encoding: utf-8
   save_args:
     indent: 2
     ensure_ascii: false

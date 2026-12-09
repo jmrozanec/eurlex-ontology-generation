@@ -244,9 +244,10 @@ class _Resolver:
 
     def __init__(self, onto: dict, text: str, config: dict, *, llm_backend: dict, model: str,  # noqa: PLR0913
                  temperature: float, vocabulary_path: str | None, structured_output: bool,
-                 num_ctx: int | None, located: dict):
+                 num_ctx: int | None, located: dict, seed: int | None = None):
         self.onto, self.text, self.config, self.located = onto, text, config, located
         self.llm = (llm_backend, model, temperature, structured_output, num_ctx)
+        self.seed = seed
         self.vocabulary_path = vocabulary_path
         self.vocab = load_vocabulary(vocabulary_path)
         self.gazetteer = load_gazetteer(None, vocabulary_path)
@@ -262,7 +263,8 @@ class _Resolver:
         user = render_prompt(self.config[f"{prefix}_user_prompt_template"], self.vocabulary_path, **values)
         warm = temperature if attempt == 0 else min(temperature + 0.3 * attempt, 0.9)   # as the revision
         response = llm_chat(backend, model, system, user, warm, schema_model=schema if structured else None,
-                            json_mode=True, num_ctx=num_ctx, max_tokens=int(self.config.get("num_predict", 1024)))
+                            json_mode=True, seed=self.seed, num_ctx=num_ctx,
+                            max_tokens=int(self.config.get("num_predict", 1024)))
         return _load(response.content)
 
     def _answer(self, prefix: str, schema, check, hint: str = "", **values) -> tuple[tuple, int]:
@@ -359,6 +361,7 @@ def resolve_missing_items(  # noqa: PLR0913
     onto: dict, text: str, to_add: list[dict], config: dict | None, *, previous: list[dict] | None = None,
     llm_backend: dict, model: str, temperature: float, vocabulary_path: str | None = None,
     structured_output: bool = True, num_ctx: int | None = None, located: dict | None = None,
+    seed: int | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Give every to_add item an outcome; add (in place) what the answers add.
     `previous`: the resolution of the earlier rounds (its declined items are kept and
@@ -369,7 +372,7 @@ def resolve_missing_items(  # noqa: PLR0913
         return list(earlier.values()), []
     resolver = _Resolver(onto, text, config, llm_backend=llm_backend, model=model, temperature=temperature,
                          vocabulary_path=vocabulary_path, structured_output=structured_output,
-                         num_ctx=num_ctx, located=located or {})
+                         num_ctx=num_ctx, located=located or {}, seed=seed)
     items = [i for i in to_add or [] if isinstance(i, dict) and i.get("kind") in ("rule", "concept")]
     resolution, seen = [], set()
     for raw in items[: int(config.get("max_items", 12))]:

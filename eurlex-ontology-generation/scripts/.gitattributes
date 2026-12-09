@@ -1,0 +1,2 @@
+# bash fails on CRLF line endings, so shell scripts stay LF on every checkout
+*.sh text eol=lf

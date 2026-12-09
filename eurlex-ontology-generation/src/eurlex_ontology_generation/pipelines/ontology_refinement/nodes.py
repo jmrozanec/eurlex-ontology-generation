@@ -245,6 +245,8 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                                          "kind_votes": Counter(), "variants": [], "sources": set(),
                                          "provenance": []})
         e["variants"].append(cls["name"])
+        for b in cls.get("broader") or []:
+            e.setdefault("broader", set()).add(resolve(b))   # None (removed, composite) is dropped later
         e["sources"].update(cls.get("sources") or [])
         e["provenance"] = merge_evidence(e["provenance"], evidence_of(cls), MAX_EVIDENCE)
         sup = _support(cls)
@@ -317,6 +319,9 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
             events.append(change("curated_typing", str(d.get("id") or ""), actor="human",
                                  target=class_target(d["entity"]), before=before,
                                  after={k: t.get(k) for k in ("type", "is_a", "kind")}))
+
+    hierarchy = class_hierarchy(entities, typed, changes, log)
+    events.extend(hierarchy_drop_events(_dicts(merged.get("classes")), resolve, log))
 
     # ---------------------------------------------------- 6: rules
     rules: dict[str, dict[tuple, dict]] = {k: {} for k in RULE_KINDS}
@@ -445,6 +450,8 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
         if linked:
             changes["concept_linked"] += 1
             events.extend(linked)
+        if hierarchy.get(name):
+            record["broader"] = hierarchy[name]
         if t["kind"] == "individual":
             record["instance_of"] = record.pop("is_a")
             individuals.append(record)
@@ -553,6 +560,85 @@ def refine_ontology(merged: dict, wikidata: dict | None = None,
                                 "candidate_pairs": sum(len(c["pairs"]) for c in clusters)}},
     }
     return refined, report
+
+
+def class_hierarchy(entities: dict[str, dict], typed: dict[str, dict],
+                    changes: Counter, log: dict[str, list]) -> dict[str, list[str]]:
+    """Narrower -> broader class links (`broader`, from the merge's pair judge), checked:
+    both ends must be classes of the same core type (Party / Asset / Legal_extension are disjoint,
+    so a cross-type link would make the narrower class unsatisfiable) and the link must not be a
+    self-loop (ends merged into one entity). Every link that lies on a cycle is dropped: the
+    verdicts contradict each other (A < B < A), so none of them is trusted. The result does not
+    depend on the order of the input."""
+    up: dict[str, set[str]] = defaultdict(set)
+    for name in sorted(entities):
+        n_none = sum(1 for x in entities[name].get("broader") or () if x is None)
+        if n_none:
+            changes["hierarchy_dropped_removed"] += n_none
+        for b in sorted(x for x in entities[name].get("broader") or () if x is not None):
+            if b == name:
+                reason = "self"
+            elif b not in typed:
+                reason = "undefined"
+            elif "individual" in (typed[name]["kind"], typed[b]["kind"]):
+                reason = "individual"
+            elif typed[name]["type"] != typed[b]["type"]:
+                reason = "type_mismatch"
+            else:
+                up[name].add(b)
+                continue
+            changes[f"hierarchy_dropped_{reason}"] += 1
+            log[f"hierarchy_dropped_{reason}"].append(f"{name} -> {b}")
+
+    def reaches(src: str, dst: str) -> bool:
+        stack, seen = [src], set()
+        while stack:
+            x = stack.pop()
+            if x == dst:
+                return True
+            if x not in seen:
+                seen.add(x)
+                stack.extend(up.get(x, ()))
+        return False
+
+    out: dict[str, list[str]] = {}
+    for name in sorted(up):
+        keep = []
+        for b in sorted(up[name]):
+            if reaches(b, name):           # name -> b -> ... -> name
+                changes["hierarchy_dropped_cycle"] += 1
+                log["hierarchy_dropped_cycle"].append(f"{name} -> {b}")
+            else:
+                keep.append(b)
+        if keep:
+            out[name] = keep
+            changes["hierarchy_link"] += len(keep)
+    return out
+
+
+def hierarchy_drop_events(classes: list[dict], resolve, log: dict[str, list]) -> list[dict]:
+    """One `hierarchy_link_dropped` event per `broader` link the refinement drops (detail: the
+    reason). class_hierarchy counts and lists its drops (`hierarchy_dropped_<reason>`, "a -> b");
+    a link to a name resolved to nothing (leakage, composite split) reaches it as None, so it is
+    read here from the merged classes, with its original name."""
+    events: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(reason: str, name: str, broader: str) -> None:
+        if (reason, name, broader) not in seen:
+            seen.add((reason, name, broader))
+            events.append(change("hierarchy_link_dropped", reason, target=class_target(name), before=broader))
+
+    for cls in classes:
+        name = resolve(cls.get("name"))
+        for b in (cls.get("broader") or []) if name else []:
+            if resolve(b) is None:
+                add("removed", name, str(b))
+    for key in sorted(k for k in log if k.startswith("hierarchy_dropped_")):
+        for link in log[key]:
+            name, _, broader = link.partition(" -> ")
+            add(key.removeprefix("hierarchy_dropped_"), name, broader)
+    return events
 
 
 def check_consistency(onto: dict) -> dict:

@@ -3,6 +3,10 @@ from pathlib import Path
 
 import pandas as pd
 
+from eurlex_ontology_generation.utils.changelog import change, class_target, stamp
+from eurlex_ontology_generation.utils.ontology_merge_common.act_aliases import (
+    apply_act_aliases,
+)
 from eurlex_ontology_generation.utils.ontology_merge_common.assembly import (
     assemble_merged_ontology,
     check_coverage,
@@ -13,6 +17,10 @@ from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution im
     canonicalize_clusters,
     cluster_entities,
     extract_entities,
+)
+from eurlex_ontology_generation.utils.ontology_merge_common.pair_judge import (
+    hierarchy_from_report,
+    judge_and_join,
 )
 from eurlex_ontology_generation.utils.review_layers import chunk_verdict
 
@@ -78,14 +86,23 @@ def merge_partition(  # noqa: PLR0913
     similarity_threshold: float,
     embedding_backend: dict | None = None,
     fail_on_silent_loss: bool = True,
+    pair_judge: dict | None = None,
 ) -> tuple[dict, dict, pd.DataFrame]:
+    # acronyms the act defines ("Crypto Approval Authority (CAA)") -> one name per entity, per act
+    revisions, alias_report = apply_act_aliases(revisions)
     entities = extract_entities(revisions)
     entities_with_clusters = cluster_entities(entities, embedding_model, similarity_threshold, embedding_backend)
+    # optional: an LLM decides, per act, which look-alike clusters are the same entity
+    entities_with_clusters, judge_report = judge_and_join(entities_with_clusters, revisions, pair_judge)
     canonical_map, cluster_report = canonicalize_clusters(entities_with_clusters)
+    # judge's narrower/broader verdicts -> `broader` on the narrower class (empty unless link_broader)
+    hierarchy = hierarchy_from_report(judge_report, canonical_map)
 
     merged, provenance = assemble_merged_ontology(
-        revisions, canonical_map, source_label=f"partition_{part_id:03d}"
+        revisions, canonical_map, source_label=f"partition_{part_id:03d}", hierarchy=hierarchy
     )
+    provenance["act_aliases"] = alias_report
+    provenance["pair_judge"] = judge_report
     provenance["validation_issues"] = validate_merged_ontology(merged)
     attach_coverage(merged, provenance, fail_on_silent_loss)
     provenance["chunk_reviews"] = chunk_reviews(revisions)
@@ -110,11 +127,29 @@ def chunk_reviews(revisions: pd.DataFrame) -> dict[str, dict]:
 # The full report, with the concept mapping, goes to its own file (see
 # persist_coverage); the provenance keeps the summary.
 def attach_coverage(merged: dict, provenance: dict, fail_on_silent_loss: bool) -> dict:
+    record_act_aliases(provenance)
     coverage = merge_coverage(merged, provenance)
     coverage["concept_mapping"] = provenance.pop("concept_mapping", [])
     provenance["merge_coverage"] = coverage
     check_coverage(coverage, fail_on_silent_loss)
     return coverage
+
+
+def record_act_aliases(provenance: dict) -> None:
+    """apply_act_aliases renames names before the merge ({CELEX: {"old -> new": n}} in
+    provenance["act_aliases"]): the concept mapping then holds only the new name, and the
+    old spelling, still in the chunk ontologies, would look lost. Each old name gets the
+    mapping rows of its new name in the same act, and each rename a change event."""
+    mapping = provenance.setdefault("concept_mapping", [])
+    events = provenance.setdefault("events", [])
+    for celex, renames in (provenance.get("act_aliases") or {}).items():
+        rows = [m for m in mapping if str(m.get("source_id", "")).startswith(f"{celex}_")]
+        for pair, count in renames.items():
+            old, _, new = pair.partition(" -> ")
+            mapping.extend({**m, "name": old, "alias_of": new} for m in rows if m.get("name") == new)
+            events.append(stamp([change("act_alias_renamed", f"{pair} ({count})", actor="merger",
+                                        target=class_target(new), before=old, after=new)],
+                                stage="merge", celex=celex)[0])
 
 
 def persist_coverage(provenance: dict, path: Path) -> None:

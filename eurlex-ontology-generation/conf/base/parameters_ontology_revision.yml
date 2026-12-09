@@ -8,6 +8,8 @@ ontology_revision:
 
   model: gemma3:4b  
   temperature: 0.0
+  seed: 42           # Fixed sampling seed, so reruns with the same settings are comparable
+  drop_recital_rules: true  # Drop rules tagged provision "recital" after every revision (T4 fix 3)
   json_mode: true
 
   # Execution backend and parallelism settings for LLM inference
@@ -34,7 +36,7 @@ ontology_revision:
 
   # Ollama generation options to avoid output truncation on long prompts (source text + ontology + review can be sizeable)
   num_ctx: 16384        # context window size (tokens)
-  num_predict: 4096     # max tokens the model can generate for the answer
+  num_predict: 6144     # max tokens for the answer; a revision rewrites the whole ontology, and 3072 cut off dense chunks (2026-11-06)
 
   system_prompt: |
     You are an expert ontology engineer specialized in ODRL 2.2, legal knowledge representation, and EUR-Lex documents.
@@ -53,11 +55,15 @@ ontology_revision:
     {upper_ontology}
     - "kind" is "individual" for one named thing (a country, an institution, a named fund or programme) and "class" for a kind of thing.
     - Never use Permission, Prohibition, Duty, Constraint, Assignee or Target in a class name: express such content as a rule in rights_model.
+    - Every rule keeps "asset" (short class name) and "action_object" (the object copied word for word from the source text with all its qualifiers). Fill in or complete action_object where it is missing or shortened; never cut it down to the class name. action_object is a noun phrase, never a sentence: remove any subject and any "shall"/"must" verb from it, and move conditions into constraints.
     - Rule "action" is one canonical verb from: {actions} (or "other"); keep the original wording in "action_label".
     - Constraints are {{left_operand, operator, right_operand, unit}} with left_operand from: {left_operands}; operator from: {operators}.
+    - Every condition the source sentence attaches to a rule gets its own constraint, copied word for word: purpose -> purpose; exception ("except", "unless") -> condition starting "except "; prerequisite ("subject to", "provided that", "where", "in accordance with") -> condition; scope restriction ("only") -> condition; dates, periods, amounts -> dateTime / elapsedTime / payAmount; triggering events -> event. Add conditions a rule is missing; never drop one.
     - Relationship "relation" is one of: {relations}.
     - Do not keep duties or prohibitions taken from recitals (paragraphs after "Whereas:").
     - The text starts with a line "§ <section>" (Preamble, Recitals, Article N, Annex): provision must match it (article, recital, annex; other for Preamble).
+    - Rule type follows the verb of the source sentence: "shall"/"must" -> duties; "shall not"/"may not"/"is prohibited" -> prohibitions; "may"/"is authorised"/"is approved" or "shall not apply" that lifts an obligation -> permissions. A prohibition needs a negation in the sentence. Move a rule to another list only if its verb requires it, even if the review suggests otherwise. Definitions, scope, entry into force and amending instructions are not rules.
+    - One rule per actor and action: rules that split one sentence's verbs or objects for the same actor are merged into one (action_label names all verbs, action_object lists all objects). Points (a), (b), (c) with their own obligation and separate paragraphs stay separate.
     Invalid values are replaced in code after you answer, so choose the closest valid value rather than inventing one.
     6. PRESERVE VALID CONTENT: always keep the "provision" and the "evidence" of every rule and class you keep; every class or rule you add needs an "evidence" copied verbatim from the source text. Keep every class, relationship, and instance from the Candidate Ontology that was NOT flagged as wrong. Do not discard correct information.
     7. SCHEMA CONSTRAINT: The corrected ontology output MUST contain EXACTLY these top-level keys, nothing more and nothing less: "ontology_name", "description", "odrl_alignment", "classes", "relationships", "rights_model", "legal_patterns", "example_instances". NEVER include review-related fields such as "approved", "revision_required", "strengths", "weaknesses", "missing_concepts", "overall_score" in the output ontology.
@@ -84,33 +90,32 @@ ontology_revision:
 
     Return ONLY a single valid JSON object representing the CORRECTED ontology, containing EXACTLY these top-level keys (no more, no less): ontology_name, description, odrl_alignment, classes, relationships, rights_model, legal_patterns, example_instances.
 
-    Example structure (a TEMPLATE: the <...> placeholders show the shape only; NEVER copy names, actions, dates or amounts from it):
+    Structure (every value in <angle brackets> is a PLACEHOLDER describing what goes there; fill it from the source text and the candidate, never copy a placeholder, and never add a rule, amount or date that is not in the source text):
 
     {{
-      "ontology_name": "...",
-      "description": "...",
+      "ontology_name": "<ShortUniqueName>",
+      "description": "<short explanation of what this fragment covers>",
       "odrl_alignment": {{
         "core_entities": ["Asset", "Party", "Permission", "Prohibition", "Duty", "Constraint"],
-        "extensions": ["<LegalExtensionClassName>"]
+        "extensions": ["<name of each Legal_extension class>"]
       }},
       "classes": [
-        {{"name": "<PartyName>", "type": "Party", "is_a": "<parent>", "kind": "<individual|class>", "description": "...", "evidence": "<words of the text naming it, verbatim>"}},
-        {{"name": "<LegalExtensionClassName>", "type": "Legal_extension", "is_a": "<parent>", "kind": "class", "description": "...", "evidence": "<words of the text naming it, verbatim>"}}
+        {{"name": "<NameAsInText>", "type": "<one core type>", "is_a": "<one parent from the upper ontology>", "kind": "<individual or class>", "description": "<definition grounded in the text>", "evidence": "<words of the text naming it, verbatim>"}}
       ],
       "relationships": [
-        {{"source": "...", "relation": "governs", "target": "...", "description": "..."}}
+        {{"source": "<class or individual>", "relation": "<one allowed relation>", "target": "<class or individual>", "description": "<relationship as stated in the text>"}}
       ],
       "rights_model": {{
         "permissions": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_MAY>", "party": "<PartyName of who MAY act>", "assigner": "", "asset": "<AssetName>", "provision": "<article|recital|annex>",
-            "constraints": [], "evidence": "<the sentence with 'may', verbatim>"}}
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MAY act>", "assigner": "<who grants it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
+            "constraints": [{{"left_operand": "<allowed left operand>", "operator": "<allowed operator>", "right_operand": "<value copied word for word from the text>", "unit": "<unit from the text, or empty>"}}], "evidence": "<the sentence with 'may', verbatim>"}}
         ],
         "prohibitions": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL_NOT>", "party": "<PartyName of who MUST NOT act>", "assigner": "", "asset": "<AssetName>", "provision": "<article|annex>",
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST NOT act>", "assigner": "<who imposes it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
             "constraints": [], "evidence": "<the sentence with 'shall not', verbatim>"}}
         ],
         "duties": [
-          {{"action": "<canonical action>", "action_label": "<verb_object_after_SHALL>", "party": "<PartyName of who MUST act>", "assigner": "", "asset": "<AssetName>", "provision": "<article|annex>",
+          {{"action": "<canonical verb>", "action_label": "<verb_object as worded in the text>", "party": "<who MUST act>", "assigner": "<who imposes it, or empty>", "asset": "<short class name of what the action applies to>", "action_object": "<what the action applies to, copied word for word from the text with all its qualifiers>", "provision": "<where the rule is stated: recital only for a Whereas paragraph, annex for an Annex, else article>",
             "constraints": [], "evidence": "<the sentence with 'shall', verbatim>"}}
         ]
       }},
@@ -121,6 +126,8 @@ ontology_revision:
         {{"entity": "...", "example_value": "...", "source_context": "..."}}
       ]
     }}
+
+    The structure shows ONE placeholder rule per list only to show the format. Keep one rule per rule the text actually states: each list may hold none, one or many rules, and the three lists need not be the same length. Put a constraint only for a condition, date, amount or limit written in the text; otherwise use "constraints": [].
 
   # One answer per missing item (pipelines/ontology_revision/missing_items.py). After the
   # whole-ontology revision, each item of the review's to_add list that is still missing

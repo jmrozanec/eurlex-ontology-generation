@@ -40,6 +40,12 @@ def append_dedup_csv(output_path, new_rows: pd.DataFrame, key: str | list[str] =
     with FileLock(str(output_path) + ".lock"):
         if output_path.exists():
             existing = pd.read_csv(output_path, encoding="utf-8")
+            # A table kept per (chunk, round) stays so even when a writer gives only
+            # chunk_id (pipelines/ontology_agent writes its round-1 rows that way):
+            # deduplicating by chunk alone would drop the other rounds of every chunk
+            # in the file, other batches included.
+            if "round" in existing.columns and "round" in new_rows.columns and "round" not in keys:
+                keys.append("round")
             for k in keys:
                 if k not in existing.columns:
                     existing[k] = missing_key_default

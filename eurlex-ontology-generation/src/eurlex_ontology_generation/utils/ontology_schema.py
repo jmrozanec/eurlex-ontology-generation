@@ -80,10 +80,11 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
     )
     rule_fields = dict(
         action=(_lit([*vocab.action_names, OTHER_ACTION]), Field(description="Canonical verb.")),
-        action_label=(Name, Field(description="The action as worded in the text, snake_case, e.g. provide_financial_contribution.")),
+        action_label=(Name, Field(description="The action as worded in the text, snake_case verb plus object.")),
         party=(Name, Field(description="Class or individual name of the party that holds the permission, prohibition or duty (ODRL assignee).")),
         assigner=(Name, Field("", description="Party that grants the permission or imposes the duty, if stated.")),
         asset=(Name, Field("", description="Class or individual name the action applies to.")),
+        action_object=(str, Field("", description="What the action applies to, copied word for word from the text with all its qualifiers (e.g. 'vehicles registered before 1 January 2010 with a maximum mass above 3.5 tonnes'); asset stays the short class name.")),
         provision=(_lit(PROVISIONS), Field("article", description="Where the rule is stated. Recitals are not binding.")),
         constraints=(list[Constraint], Field(default_factory=list, max_length=6)),
         evidence=(Quote, Field("", description=EVIDENCE_HELP)),

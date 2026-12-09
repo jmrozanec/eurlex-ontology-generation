@@ -213,3 +213,16 @@ def test_unreviewed_layer_imports_the_core_and_reuses_its_iris(merged):
     assert summary["unreviewed_layer"]["shacl_with_core"]["results_by_severity"].get("Violation", 0) == 0
     reasons = [str(o) for o in layer.objects(None, URIRef(BASE + "ontology#reviewReason"))]
     assert any("32016D2371_14 (round 2): blocking modal_without_rule" in r for r in reasons)
+
+
+def test_broader_links_across_the_layers_go_to_the_unreviewed_layer(merged):
+    core, unreviewed = split_review_layers(_refine(merged)[0])
+    loan = next(c for c in core["classes"] if c["name"] == "Loan")
+    report = next(c for c in unreviewed["classes"] if c["name"] == "Report")
+    report["broader"], loan["broader"] = ["Loan"], ["Report"]
+    graph, _, summary, layer = export_and_validate(core, BASE, None, None, True, False, None, unreviewed)
+    loan_iri, report_iri = URIRef(BASE + "entity/Loan"), URIRef(BASE + "entity/Report")
+    assert (report_iri, RDFS.subClassOf, loan_iri) in layer       # layer class under a core class
+    assert (loan_iri, RDFS.subClassOf, report_iri) in layer       # core class under a layer class
+    assert (loan_iri, RDFS.subClassOf, report_iri) not in graph   # the core does not depend on the layer
+    assert summary["unreviewed_layer"]["shacl_with_core"]["results_by_severity"].get("Violation", 0) == 0

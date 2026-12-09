@@ -141,12 +141,16 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
     ontologies: pd.DataFrame,
     canonical_map: dict[str, dict[str, str]],
     source_label: str,
+    hierarchy: dict[str, set[str]] | None = None,
 ) -> tuple[dict, dict]:
     """Returns (merged, provenance). The provenance holds:
     - `concept_mapping`: one row per class mention (chunk, name, type) with its
       canonical name, or the reason it was dropped;
     - `events`: change-log events of the merge (actor `merger`);
-    - `dropped`: counts per reason."""
+    - `dropped`: counts per reason.
+
+    `hierarchy`: extra {narrower canonical name: {broader canonical names}} links (pair judge).
+    Links already carried by the input classes (`broader`) are resolved and kept as well."""
     vocab = load_vocabulary()
 
     # Build entity resolver to map raw strings to canonical names
@@ -194,6 +198,9 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
     is_a_votes: dict[str, Counter] = defaultdict(Counter)
     kind_votes: dict[str, Counter] = defaultdict(Counter)
     forced: dict[str, dict] = {}               # individual names: kind (and is_a) set by the merge
+    broader_of: dict[str, set[str]] = defaultdict(set)
+    for narrow, broads in (hierarchy or {}).items():
+        broader_of[narrow].update(broads)
     class_iri: dict[str, str] = {}
     class_approved: Counter = Counter()
     class_chunks: Counter = Counter()
@@ -294,6 +301,13 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
                 is_a_votes[name][cls["is_a"]] += chunks
             if cls.get("kind"):
                 kind_votes[name][cls["kind"]] += chunks
+            for b in cls.get("broader") or []:
+                rb = resolve(b)
+                if rb:
+                    broader_of[name].add(rb)
+                else:   # the broader name maps to no class (dropped, composite): no silent loss
+                    row_events.append(change("broader_dropped", "unresolved", actor="merger",
+                                             target=class_target(name), before=b))
             if cls.get("iri"):
                 class_iri.setdefault(name, cls["iri"])
             class_approved[name] += _approved_support(cls, row_approved, chunks)
@@ -502,6 +516,16 @@ def assemble_merged_ontology(  # noqa: PLR0912, PLR0915
             entry["provenance"] = class_prov[name]
         if name in defined:
             entry["defined_by_merge"] = defined[name]
+        # narrower -> broader links; a link whose ends were merged into one class is dropped
+        broader = sorted(b for b in broader_of.get(name, ()) if b != name and b in classes)
+        if broader:
+            entry["broader"] = broader
+        if len(broader_of.get(name, ())) > len(broader):
+            dropped["broader_self_or_undefined"] += len(broader_of[name]) - len(broader)
+        for b in sorted(broader_of.get(name, set()) - set(broader)):   # one event per dropped link
+            events.append(stamp([change("broader_dropped", "self" if b == name else "undefined",
+                                        actor="merger", target=class_target(name), before=b)],
+                                stage="merge")[0])
         final_classes.append(entry)
 
     # a name that is used as party/asset in the rights model but typed Legal_extension stays as is:

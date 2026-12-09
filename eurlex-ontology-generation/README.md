@@ -22,6 +22,7 @@ merge coverage, linking, evaluation, export).
 | `data/01_raw/EurLex_all.csv` | the corpus (not in the repository) | the CEPS EurLex dataset (Harvard Dataverse); put the CSV in `data/01_raw/` |
 | A GPU (optional, recommended) | the LLM loop and ReLiK are slow on CPU | any CUDA machine; Ollama and torch use it automatically |
 | Internet (concept linking only) | Wikipedia API, Publications Office SPARQL endpoint, Hugging Face models | — |
+| DeepSeek API key (optional) | extraction agent, API runs, merge pair judge, scorer judge for new pairs | `export DEEPSEEK_API_KEY=...` (see `RUNNING_DEEPSEEK_AND_AGENT.md`) |
 
 Other LLM providers (any OpenAI-compatible server, Anthropic) can replace Ollama: see the
 backend profiles in `conf/base/globals.yml`. API keys are read only from environment variables.
@@ -59,8 +60,26 @@ Always name the pipeline: a bare `kedro run` runs every pipeline, including all 
    ```
    uv run python scripts/run_ontology_batches.py --start-batch 0 --end-batch 9 --max-batches 10
    ```
-   Flags: `--parallel`, `--review-rounds` (default 2). State in
-   `data/03_primary/chunk_batch_manifest.csv`; outputs in `data/04_feature/`.
+   Flags: `--parallel`, `--review-rounds` (default 2), `--from-round N` (rerun completed
+   batches from revision round N). State in `data/03_primary/chunk_batch_manifest.csv`;
+   outputs in `data/04_feature/`.
+
+   **Extraction agent** (alternative to the three LLM steps, DeepSeek only): `--mode agent`
+   runs `pipelines/ontology_agent`, an LLM tool loop per chunk that can read the whole act
+   (config `conf/base/parameters_ontology_agent.yml`, skills in `agent_skills*/`). It writes
+   the same three tables, so merge, export and the scorer work, but its output skips part of
+   the pipeline: no `source` / provenance on classes and rules (so no `prov:wasDerivedFrom`
+   in the Turtle), no rule repair (`repair_rules`), no rules-only pass, no `to_add` items, no
+   `change_log` column (so nothing goes to `removed_items`). Its `approved` is the agent's own
+   check accepting the submission, not an independent review, so the review layers do not mean
+   the same as in a pipeline run. Setup, API env and commands:
+   `RUNNING_DEEPSEEK_AND_AGENT.md`.
+
+   **API env for pipeline runs**: create it with `scripts/make_api_env_with_repair.py` (same
+   flags as `make_api_env.py`, which it runs unchanged; `--repair-model` optional). It also puts
+   the repair check (`repair` in `conf/base/globals.yml`) on the API model. With
+   `make_api_env.py` alone that check stays on local Ollama, and without Ollama the values it
+   would have repaired are removed.
 3. **Merge → refinement → export**:
    ```
    uv run python scripts/run_ontology_merge.py                     # partitions not merged yet + global merge
@@ -106,6 +125,29 @@ uv run python scripts/evaluate_ontology.py data/07_model_output/eurlex_odrl_onto
 merge coverage, linked concepts). The annotation sheets are filled by people; scores avoid
 comparing the gazetteer with itself (see `QUALITY_HARNESS.md`).
 
+**Rule-level scores against the gold** (`evaluation/`: gold rules of 11 acts, frozen scorer,
+paired comparison; details in `evaluation/README.md`, runs in `RUNNING_DEEPSEEK_AND_AGENT.md`).
+Two steps of this project's own come before the scorer, which is never changed:
+
+```
+uv run python scripts/sample_batches.py          # batch range of each sample act for this chunking
+SAMPLE=data/03_primary/eval_sample_batches.csv bash /tmp/run_sample.sh . <run> [kedro env]
+uv run python scripts/export_scorer_run.py --source <run folder> --out <run folder>-scored
+cd evaluation/scorer
+uv run --no-project --with pandas --with scikit-learn --with tabulate python score_run.py \
+    <name>=<run folder>-scored --out scores/<name>.md
+```
+
+- `sample_batches.py`: `evaluation/samples/t3_sample.csv` gives batch ids of the 2000/200
+  window chunking; with the structural chunking the same ids hold other acts.
+- `export_scorer_run.py`: the scorer reads a chunk's revision only when its last row is
+  `revised`, otherwise the candidate; here a chunk has one revision row per round and the
+  latest is the final one (`skipped_not_required` after an approved revision, for example).
+  The export keeps the latest round per chunk, marked so that the scorer reads it; agent rows
+  are copied unchanged (agent runs are scored on their candidate).
+- The judge (DeepSeek) is called only for pairs not in `evaluation/scorer/judge_cache.jsonl`;
+  it needs `DEEPSEEK_API_KEY`.
+
 ## Human curation
 
 `scripts/curation.py list|show|accept` reviews proposals written by the curation agent
@@ -121,11 +163,13 @@ pending links of an entity). Typing and classes: `set_typing`, `promote_class`, 
 ## Tests
 
 ```
-uv run pytest tests/ -k "not test_run and not pipelines" --no-cov
+uv run pytest tests/ --ignore=tests/test_run.py --ignore=tests/pipelines --no-cov
 uv run ruff check .
 ```
 
-`tests/pipelines/*` are empty Kedro stubs and `tests/test_run.py` is template code.
+`tests/pipelines/*` are empty Kedro stubs and `tests/test_run.py` is template code. Exclude
+them by path: a `-k "not test_run"` filter also deselects tests whose name contains `test_run`
+(e.g. `test_run_act_keeps_order_and_carries_memory`).
 
 ## Layout
 
@@ -135,6 +179,9 @@ uv run ruff check .
 | `src/eurlex_ontology_generation/pipelines/` | Kedro pipelines (setup, generation, review, revision, merge, refinement, export) |
 | `src/eurlex_ontology_generation/utils/` | shared code: chunking, LLM client, provenance, change log, repair, merge, linking, export |
 | `src/eurlex_ontology_generation/resources/` | controlled vocabulary, gazetteer, SHACL shapes |
-| `scripts/` | orchestration, reports, evaluation, curation, linking |
+| `src/eurlex_ontology_generation/agent/` | curation agent (MCP server) and extraction agent (`extraction/`) |
+| `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`, `make_api_env_with_repair.py`), sample runs (`run_sample.sh`) |
+| `evaluation/` | gold rules, frozen scorer, paired comparison |
+| `agent_skills/`, `agent_skills_lib002/` | skills of the extraction agent (default library; frozen library of its scored run) |
 | `data/` | numbered Kedro data layers (mostly git-ignored) |
 | `publish/w3id/` | redirects for the `https://w3id.org/eurlex-odrl/` namespace |

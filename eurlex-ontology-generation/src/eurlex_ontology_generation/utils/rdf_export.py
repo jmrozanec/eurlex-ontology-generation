@@ -9,7 +9,8 @@ Layout of the graph
 TBox
   eo:Party ≡ odrl:Party, eo:Asset ≡ odrl:Asset, eo:LegalExtension; pairwise disjoint.
   Upper classes (eo:Fund, eo:Country, ...) are subclasses of their core class.
-  Domain classes (kind=class) are owl:Class, rdfs:subClassOf their upper class.
+  Domain classes (kind=class) are owl:Class, rdfs:subClassOf their upper class, and
+  rdfs:subClassOf the domain classes listed in `broader` (narrower -> broader, T13).
 ABox
   Individuals (kind=individual) are owl:NamedIndividual typed with their upper
   class; Wikidata IDs as owl:sameAs, EU Vocabularies IRIs as skos:exactMatch
@@ -250,6 +251,25 @@ def _review(g: Graph, eo: Namespace, node, status: Any) -> None:
             g.add((node, eo.reviewReason, Literal(verdict_text(chunk))))
 
 
+def cross_layer_broader(g: Graph, layer: dict, core: dict, iri_of: dict[str, URIRef], stats: dict) -> None:
+    """`broader` links between the two review layers (utils/review_layers.py), written in the
+    unreviewed layer: a layer class under a core class (the core is imported, its IRIs are
+    known) and a core class under a layer class (the core must not depend on the layer, so
+    the core export skips it). Links inside one layer are written by the loop above."""
+    layer_names = {c["name"] for c in layer.get("classes", [])}
+    core_names = {c["name"] for c in core.get("classes", [])}
+    pairs = [(c["name"], b) for c in layer.get("classes", []) for b in c.get("broader") or []
+             if b in core_names and b not in layer_names]
+    pairs += [(c["name"], b) for c in core.get("classes", []) for b in c.get("broader") or []
+              if b in layer_names and c["name"] not in layer_names]
+    for narrow, broad in pairs:
+        g.add((iri_of[narrow], RDFS.subClassOf, iri_of[broad]))
+        stats["class_links"] += 1
+        skipped = f"broader {narrow} -> {broad}: not a domain class"
+        if skipped in stats["skipped"]:
+            stats["skipped"].remove(skipped)
+
+
 def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
                vocabulary_path: str | None = None,
                act_metadata: dict | None = None,
@@ -364,6 +384,20 @@ def export_rdf(refined: dict, base_iri: str = DEFAULT_BASE_IRI,
         if i.get("member_state") is not None:
             g.add((node, eo.memberState, Literal(bool(i["member_state"]))))
         stats["individuals"] += 1
+
+    # domain hierarchy: "narrower is a kind of broader" (refinement has checked type and cycles);
+    # added after all entities have their IRI, so the links never change IRI assignment
+    class_names = {c["name"] for c in refined.get("classes", [])}
+    stats["class_links"] = 0
+    for c in refined.get("classes", []):
+        for b in c.get("broader") or []:
+            if b in class_names and b != c["name"]:
+                g.add((iri_of[c["name"]], RDFS.subClassOf, iri_of[b]))
+                stats["class_links"] += 1
+            else:
+                stats["skipped"].append(f"broader {c['name']} -> {b}: not a domain class")
+    if imports is not None:
+        cross_layer_broader(g, refined, imports, iri_of, stats)
 
     for e in refined.get("classes", []) + refined.get("individuals", []):
         rel = e.get("related_individual")

@@ -43,6 +43,8 @@ def create_pipeline(**kwargs) -> Pipeline:
                     "params:ontology_generation.num_predict",
                     "params:ontology_generation.max_attempts",
                     "params:ontology_generation.repair",
+                    "params:ontology_generation.seed",
+                    "params:ontology_generation.drop_recital_rules",
                 ],
                 outputs="ontology_candidates_batch",
                 name="generate_partial_ontologies_node",

@@ -17,6 +17,7 @@ from ...utils.ontology_schema import build_ontology_model
 from ...utils.persist import append_dedup_csv, persist_removed_items
 from ...utils.provenance import attach_provenance
 from ...utils.repair import build_repairer
+from ...utils.rule_filters import filter_rules
 from ...utils.rule_repair import repair_rules
 from ...utils.vocabulary import render_prompt
 from .rules_pass import run_rules_pass
@@ -152,6 +153,8 @@ def generate_partial_ontologies(
     num_predict: int | None = None,
     max_attempts: int = 2,
     repair: dict | None = None,
+    seed: int | None = None,
+    drop_recitals: bool = False,
 ) -> pd.DataFrame:
 
     # The system prompt carries the controlled vocabulary; render it once.
@@ -165,7 +168,11 @@ def generate_partial_ontologies(
         chunk_text = "" if pd.isna(row["chunk_text"]) else str(row["chunk_text"])
         segments_json = row.get("segments") if isinstance(row.get("segments"), str) else None
         base = {"batch_id": batch_id, "chunk_id": row["chunk_id"], "CELEX": row["CELEX"],
-                "segments": segments_json}
+                "segments": segments_json,
+                # Token usage of the generation call (empty when no call was made)
+                "done_reason": "", "prompt_tokens": 0, "output_tokens": 0,
+                # rules / action_objects removed by the filters below (T4 fix 3 and 5)
+                "recital_rules_dropped": 0, "sentence_objects_dropped": 0}
 
         def stamped(events: list) -> str:
             return json.dumps(stamp(events, stage="generation", round=0, chunk_id=row["chunk_id"],
@@ -197,12 +204,16 @@ def generate_partial_ontologies(
                     llm_backend, model, rendered_system_prompt, user_prompt,
                     min(temperature + 0.3 * attempt, 0.9),
                     schema_model=schema_model, json_mode=json_mode,
-                    num_ctx=num_ctx, max_tokens=num_predict,
+                    seed=seed, num_ctx=num_ctx, max_tokens=num_predict,
                 )
             except Exception as exc:  # timeouts, server errors after the client's retries
                 failure = f"attempt {attempt + 1}: {type(exc).__name__}: {str(exc)[:200]}"
                 logger.warning("chunk %s: generation %s", row["chunk_id"], failure)
                 continue
+            # Token usage of the last answer, so truncation (done_reason "length") or a
+            # prompt near num_ctx is visible, also on a chunk whose attempts all failed
+            base.update(done_reason=response.done_reason, prompt_tokens=response.prompt_tokens,
+                        output_tokens=response.output_tokens)
             parsed = extract_json(response.content)
             if isinstance(parsed, dict) and "error" not in parsed:
                 ontology_json = parsed
@@ -224,7 +235,8 @@ def generate_partial_ontologies(
                 rules_events = run_rules_pass(
                     ontology_json, chunk_text, rules_pass, llm_backend=llm_backend, model=model,
                     temperature=temperature, vocabulary_path=vocabulary_path,
-                    structured_output=structured_output, num_ctx=num_ctx, num_predict=num_predict)
+                    structured_output=structured_output, num_ctx=num_ctx, num_predict=num_predict,
+                    seed=seed)
             except Exception as exc:  # the main extraction is still usable
                 rules_events = [change("rules_pass_failed", str(exc)[:200], actor="llm_generator",
                                        target="rights_model")]
@@ -232,7 +244,14 @@ def generate_partial_ontologies(
         notes: list = []
         if cleanup_candidates and "error" not in ontology_json:
             ontology_json, notes = cleanup_ontology(ontology_json, chunk_text, repairer=repairer)
-        notes = rules_events + notes
+        # Rules the model itself tags as coming from a recital are not binding: drop them
+        # before review, so neither the reviewer nor the merge sees them.
+        # An action_object that copies the provision ("X shall ...") is not an object: drop it.
+        # Both run after the cleanup, which first sets `provision` from the chunk's section
+        # header; utils/rule_filters.py records what they remove as change events.
+        ontology_json, filter_events, recitals_dropped, objects_cleaned = filter_rules(
+            ontology_json, drop_recitals)
+        notes = rules_events + notes + filter_events
         # Source of every class, rule and constraint: CELEX, chunk, article/paragraph,
         # act offsets and the quoted span (utils/provenance.py)
         provenance_notes = []
@@ -247,6 +266,8 @@ def generate_partial_ontologies(
             "ontology": json.dumps(ontology_json, ensure_ascii=False),
             "cleanup_notes": json.dumps(notes, ensure_ascii=False),
             "change_log": stamped(notes + provenance_notes),
+            "recital_rules_dropped": recitals_dropped,
+            "sentence_objects_dropped": objects_cleaned,
         }
 
     rows = [row for _, row in chunks.iterrows()]

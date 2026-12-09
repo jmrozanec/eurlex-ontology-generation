@@ -1,0 +1,2 @@
+# Keep gold, source texts and scorer code byte-identical on every OS: FROZEN.json checks their SHA-256.
+* -text

@@ -153,6 +153,25 @@ def test_global_merge_and_refinement_keep_everything():
     assert {"Eesti_Energia_AS", "Decision_(EU)_2016/2371"} <= individuals
 
 
+def test_act_alias_keeps_the_old_spelling_in_the_coverage():
+    # apply_act_aliases renames "CAA" to its long form before the merge: the old
+    # spelling stays in the concept mapping and the rename is a change event
+    text = "The Crypto Approval Authority (CAA) shall publish the list."
+    rows = pd.DataFrame([
+        _row("32099R0001_1", [_cls("CryptoApprovalAuthority", is_a="Agency")]),
+        _row("32099R0001_2", [_cls("CAA", is_a="Agency")]),
+    ]).assign(text=text)
+    merged, provenance, _ = merge_partition(rows, 0, "none", 0.86, NO_EMBEDDINGS)
+    assert provenance["act_aliases"] == {"32099R0001": {"CAA -> CryptoApprovalAuthority": 1}}
+    coverage = provenance["merge_coverage"]
+    assert coverage["silent_losses"] == []
+    old = [m for m in coverage["concept_mapping"] if m["name"] == "CAA"]
+    assert old and all(m["alias_of"] == "CryptoApprovalAuthority" and m["status"] == "mapped" for m in old)
+    assert {m["canonical"] for m in old} <= {c["name"] for c in merged["classes"]}
+    event = next(e for e in provenance["events"] if e["code"] == "act_alias_renamed")
+    assert (event["before"], event["after"], event["celex"]) == ("CAA", "CryptoApprovalAuthority", "32099R0001")
+
+
 def test_silent_loss_fails_the_run():
     coverage = {"source_label": "partition_000",
                 "silent_losses": [{"name": "X", "why": "canonical missing from the merged ontology"}]}
