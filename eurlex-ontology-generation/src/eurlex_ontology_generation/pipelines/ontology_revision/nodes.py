@@ -1,13 +1,35 @@
 import json
+import logging
 import re
 from pathlib import Path
+
 import pandas as pd
 
+from ...utils.changelog import change, diff_ontologies, stamp
 from ...utils.llm_client import llm_chat, run_parallel
 from ...utils.ontology_normalize import normalize_chunk_ontology
 from ...utils.ontology_schema import build_ontology_model
-from ...utils.persist import append_dedup_csv
+from ...utils.persist import append_dedup_csv, persist_removed_items
+from ...utils.provenance import attach_provenance, strip_provenance
+from ...utils.repair import build_repairer
+from ...utils.rule_repair import repair_rules
 from ...utils.vocabulary import load_vocabulary, render_prompt
+from ..ontology_review.ontology_checks import revision_brief
+from .missing_items import finalize_resolution, not_revised, resolve_missing_items
+
+logger = logging.getLogger(__name__)
+
+
+# Save the raw text of a failed LLM attempt, to see where a runaway generation starts
+def _dump_failed_response(chunk_id, attempt: int, content) -> None:
+    try:
+        directory = Path("logs/batches/failed_revisions")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{chunk_id}_attempt{attempt + 1}.txt").write_text(
+            content or "", encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 # The revision output is validated against the same vocabulary-driven schema
@@ -19,7 +41,7 @@ from ...utils.vocabulary import load_vocabulary, render_prompt
 def get_batch_group_id(
     batch_id: int,
     batch_group_size: int,
-) -> int:    
+) -> int:
 
     if batch_id < 0:
         raise ValueError(
@@ -39,7 +61,8 @@ def load_ontology_reviews(
     batch_id: int,
     batch_group_size: int,
     reviews_directory: str,
-) -> pd.DataFrame:    
+    review_round: int = 0,
+) -> pd.DataFrame:
 
     group_id = get_batch_group_id(
         batch_id=batch_id,
@@ -66,12 +89,14 @@ def load_ontology_reviews(
         reviews["batch_id"] == batch_id
     ].copy()
 
-    # The reviews file keeps every round; revise against the latest one.
+    # The reviews file keeps every round, including rows left by earlier runs of the
+    # same batch. A revision of round N must use the review of round N-1 and nothing
+    # else: taking "the latest round" silently picks up stale rows from a previous run.
     if "round" not in batch_reviews.columns:
         batch_reviews["round"] = 0
     batch_reviews["round"] = batch_reviews["round"].fillna(0).astype(int)
     batch_reviews = (
-        batch_reviews.sort_values("round")
+        batch_reviews[batch_reviews["round"] == review_round]
         .drop_duplicates(subset=["chunk_id"], keep="last")
     )
 
@@ -83,7 +108,7 @@ def load_ontology_reviews(
     if batch_reviews.empty:
         raise ValueError(
             f"No ontology reviews found for batch "
-            f"{batch_id} in {reviews_path}."
+            f"{batch_id}, review round {review_round}, in {reviews_path}."
         )
 
     return batch_reviews.reset_index(drop=True)
@@ -106,73 +131,176 @@ def revise_ontologies(
     revision_round: int = 1,
     normalize_after_revision: bool = True,
     vocabulary_path: str | None = None,
+    max_retries: int = 2,
+    repair: dict | None = None,
+    missing_items: dict | None = None,
 ) -> pd.DataFrame:
+    """Revise the chunks of one batch whose review requires it. After the LLM rewrites
+    the ontology, every item of the review's to_add list gets an outcome, one small
+    LLM call per item still missing (missing_items.py): column to_add_resolution."""
 
     rendered_system_prompt = render_prompt(system_prompt, vocabulary_path)
     schema_model = build_ontology_model(vocabulary_path) if json_mode else None
+    # corrects unsupported values before the normaliser would remove them (utils/repair.py)
+    repairer = build_repairer(repair, vocabulary_path)
 
-    def _normalize(ontology: dict) -> tuple[dict, list]:
+    def _normalize(ontology: dict, text: str | None = None,
+                   original: dict | None = None) -> tuple[dict, list]:
         if not normalize_after_revision:
             return ontology, []
-        return normalize_chunk_ontology(ontology, load_vocabulary(vocabulary_path))
+        return normalize_chunk_ontology(
+            ontology, load_vocabulary(vocabulary_path), source_text=text, original=original,
+            repairer=repairer,
+        )
 
     ontology_reviews = load_ontology_reviews(
         batch_id=batch_id,
         batch_group_size=batch_group_size,
         reviews_directory=reviews_directory,
+        review_round=revision_round - 1,
     )
 
     # Helper closure to process and revise a single ontology row
     def _revise_row(row) -> dict:
+        segments_json = row.get("segments") if isinstance(row.get("segments"), str) else None
         base = {
             "batch_id": batch_id,
             "chunk_id": row["chunk_id"],
             "round": revision_round,
             "CELEX": row["CELEX"],
             "text": row["text"],
+            "segments": segments_json,
+            # what the review asked to add; the next review checks it was added
+            "to_add": row.get("to_add") if isinstance(row.get("to_add"), str) else "[]",
         }
+
+        located = {"celex": row["CELEX"], "chunk_id": row["chunk_id"],
+                   "segments": json.loads(segments_json) if segments_json else None}
+        # outcomes of the to_add items of earlier rounds, carried by the review
+        previous_resolution = _json_list(row.get("to_add_resolution"))
+
+        def locate(ontology: dict) -> list:
+            """Locate the sources again (the revision may have moved or added elements)
+            and repair rules and classes that contradict their own sentence
+            (utils/rule_repair.py). Returns the events."""
+            if not isinstance(ontology, dict):
+                return []
+            return (attach_provenance(ontology, row["text"], **located)
+                    + repair_rules(ontology, row["text"], **located))
+
+        def log(events: list) -> str:
+            """Every event of this row, stamped with stage and round."""
+            return json.dumps(stamp(events, stage="revision", round=revision_round,
+                                    chunk_id=row["chunk_id"], celex=row["CELEX"]),
+                              ensure_ascii=False)
+
+        def with_provenance(ontology: dict, events: list) -> str:
+            return log(events + locate(ontology))
 
         if not row["revision_required"]:
             try:
-                kept, changes = _normalize(json.loads(row["ontology"]))
-                ontology = json.dumps(kept, ensure_ascii=False)
+                kept, changes = _normalize(json.loads(row["ontology"]), row["text"])
             except (TypeError, json.JSONDecodeError):
-                ontology, changes = row["ontology"], []
+                kept, changes = None, []
+            change_log = with_provenance(kept, list(changes))
+            ontology = json.dumps(kept, ensure_ascii=False) if kept is not None else row["ontology"]
+            stalled = str(row.get("status")) == "stalled"
+            approved = str(row.get("approved")).strip().lower() == "true"
+            resolution = not_revised(_json_list(base["to_add"]), previous_resolution,
+                                     "chunk stalled: not revised" if stalled else "chunk approved: not revised")
             return {**base, "ontology": ontology, "revised": False,
-                    "revision_status": "skipped_not_required",
-                    "approved_in_round": int(row.get("round", 0) or 0),
-                    "normalization_changes": json.dumps(changes, ensure_ascii=False)}
+                    "revision_status": "skipped_stalled" if stalled else "skipped_not_required",
+                    "approved_in_round": int(row.get("round", 0) or 0) if approved else None,
+                    "normalization_changes": json.dumps(changes, ensure_ascii=False),
+                    "to_add_resolution": json.dumps(resolution, ensure_ascii=False),
+                    "change_log": change_log}
 
         user_prompt = render_prompt(
             user_prompt_template, vocabulary_path,
-            ontology=row["ontology"], text=row["text"], review=row["review"],
+            # only what the reviser needs: verified weaknesses, amendments, to_add
+            ontology=strip_provenance(row["ontology"]), text=row["text"],
+            review=revision_brief(row["review"]),
         )
 
-        response = llm_chat(
-            llm_backend, model, rendered_system_prompt, user_prompt, temperature,
-            schema_model=schema_model,
-            num_ctx=num_ctx,
-            max_tokens=num_predict,
-        )
-        revision_text = response.content
+        revised_ontology_json, used_fallback, response = None, True, None
+        for attempt in range(max_retries + 1):
+            # at temperature 0 a generation loop repeats itself identically:
+            # warm up a little on every retry
+            attempt_temperature = (
+                temperature if attempt == 0 else min(temperature + 0.3 * attempt, 0.9)
+            )
+            response = llm_chat(
+                llm_backend, model, rendered_system_prompt, user_prompt, attempt_temperature,
+                schema_model=schema_model,
+                num_ctx=num_ctx,
+                max_tokens=num_predict,
+            )
+            parsed, failed = extract_json(response.content, row["ontology"])
+            if not failed and parsed.get("classes"):
+                revised_ontology_json, used_fallback = parsed, False
+                break
+            logger.warning(
+                "chunk %s: revision attempt %d/%d failed (done_reason=%s, %d chars, head=%r, tail=%r)",
+                row["chunk_id"], attempt + 1, max_retries + 1, response.done_reason,
+                len(response.content or ""), (response.content or "")[:300],
+                (response.content or "")[-200:],
+            )
+            _dump_failed_response(row["chunk_id"], attempt, response.content)
+            # A runaway generation (hit num_predict) did not recover with a higher
+            # temperature (chunks 14/15 of batch 46 failed 3/3): retrying only burns minutes.
+            if response.done_reason == "length":
+                break
+        reviewed = _safe_load(row["ontology"])
+        events: list = []
+        if used_fallback:
+            revised_ontology_json = _build_fallback_json(row["ontology"])
+            events.append(change("revision_failed_original_kept", str(response.done_reason),
+                                 actor="llm_reviser", target="ontology"))
         done_reason = response.done_reason
 
-        revised_ontology_json, used_fallback = extract_json(revision_text, row["ontology"])
-
-        if not used_fallback and not revised_ontology_json.get("classes"):
-            revised_ontology_json = _build_fallback_json(row["ontology"])
-            used_fallback = True
-
+        extra_keys = sorted(set(revised_ontology_json) - set(expected_ontology_keys))
         revised_ontology_json, had_extra_keys = _strip_unexpected_keys(
             revised_ontology_json, expected_ontology_keys
         )
+        if had_extra_keys:
+            events.append(change("extra_keys_stripped", "top-level keys outside the schema",
+                                 target="ontology", before=extra_keys))
+        before_sync = list((revised_ontology_json.get("odrl_alignment") or {}).get("extensions") or [])
         revised_ontology_json = _sync_extensions_with_classes(revised_ontology_json)
+        after_sync = revised_ontology_json.get("odrl_alignment", {}).get("extensions")
+        if sorted(before_sync) != after_sync:
+            events.append(change("extensions_synced", "rebuilt from the Legal_extension classes",
+                                 target="odrl_alignment.extensions", before=before_sync, after=after_sync))
+        # what the LLM changed with respect to the reviewed ontology, element by element
+        if not used_fallback:
+            events = diff_ontologies(reviewed, revised_ontology_json, actor="llm_reviser",
+                                     code_prefix="llm_revision") + events
 
         # Deterministic fixes the LLM is unreliable at (typing, leakage,
         # vocabulary, referential closure). Recorded per chunk.
-        changes: list = []
-        if not used_fallback:
-            revised_ontology_json, changes = _normalize(revised_ontology_json)
+        # Normalise also the fallback (original) ontology: a failed LLM revision must
+        # still drop values that have no support in the source text.
+        # `original` (the ontology that was reviewed) is used to restore fields the LLM dropped, e.g. `provision`.
+        revised_ontology_json, changes = _normalize(revised_ontology_json, row["text"], reviewed)
+        events += list(changes) + locate(revised_ontology_json)
+
+        # Every item of to_add gets an outcome: covered by the revision (checked on the
+        # normalised, located ontology), added or declined by one small LLM call per
+        # item, or open (missing_items.py). What the calls add goes through the same
+        # normalisation, provenance and repair (normalisation is idempotent on the rest).
+        resolution, item_events = resolve_missing_items(
+            revised_ontology_json, row["text"], _json_list(base["to_add"]), missing_items,
+            previous=previous_resolution, llm_backend=llm_backend, model=model, temperature=temperature,
+            vocabulary_path=vocabulary_path, structured_output=json_mode, num_ctx=num_ctx, located=located,
+        )
+        events += item_events
+        if any(e["code"] == "missing_item_added" for e in item_events):
+            revised_ontology_json, more = _normalize(revised_ontology_json, row["text"], reviewed)
+            changes = list(changes) + list(more)
+            events += list(more) + locate(revised_ontology_json)
+        # an item reported as added must still be there after the cleanup
+        resolution, dropped = finalize_resolution(resolution, revised_ontology_json, row["text"], located)
+        change_log = log(events + dropped)
 
         if used_fallback:
             status = ("failed_truncated_output" if done_reason == "length"
@@ -189,11 +317,13 @@ def revise_ontologies(
             "revision_status": status,
             "approved_in_round": None,
             "normalization_changes": json.dumps(changes, ensure_ascii=False),
+            "to_add_resolution": json.dumps(resolution, ensure_ascii=False),
+            "change_log": change_log,
         }
 
     rows = [row for _, row in ontology_reviews.iterrows()]
     results = run_parallel(_revise_row, rows, llm_backend.get("max_workers", 1))
-    
+
     return pd.DataFrame(results)
 
 
@@ -203,7 +333,8 @@ def persist_ontology_revisions(
     batch_id: int,
     batch_group_size: int,
     output_directory: str,
-) -> str:    
+    removed_items_directory: str | None = None,
+) -> str:
 
     group_id = get_batch_group_id(
         batch_id=batch_id,
@@ -211,8 +342,11 @@ def persist_ontology_revisions(
     )
 
     output_path = Path(output_directory) / f"part_{group_id:03d}.csv"
+    # removals that could not be repaired go to a review queue (one row per event)
+    persist_removed_items(ontology_revised, removed_items_directory, group_id)
 
-    return append_dedup_csv(output_path, ontology_revised)
+    # one row per (chunk, round): the history of revisions is kept
+    return append_dedup_csv(output_path, ontology_revised, key=["chunk_id", "round"])
 
 
 # Node 2: validate revised ontologies (schema + grounding checks)
@@ -239,7 +373,7 @@ def validate_revised_ontologies(
     valid_odrl_core_types: list,
     currency_check_exclusions: list,
 ) -> pd.DataFrame:
-    
+
     valid_types = set(valid_odrl_core_types) | {"Legal_extension"}
 
     reports = []
@@ -309,7 +443,7 @@ def validate_revised_ontologies(
             issues.append(f"extensions_without_class:{sorted(extensions_without_class)}")
         if classes_without_extension:
             issues.append(f"classes_without_extension:{sorted(classes_without_extension)}")
-        
+
         # Strip known false-positive phrases (e.g. "EUR-Lex", the EU legal
         # database name, which is NOT the Euro currency) from BOTH the
         # ontology text and the source text before matching, so mentions
@@ -349,7 +483,7 @@ def persist_validation_reports(
     batch_id: int,
     batch_group_size: int,
     output_directory: str,
-) -> str:    
+) -> str:
 
     group_id = get_batch_group_id(
         batch_id=batch_id,
@@ -362,6 +496,16 @@ def persist_validation_reports(
 
 
 # Helpers
+def _json_list(value) -> list:
+    if isinstance(value, list):
+        return value
+    try:
+        data = json.loads(value) if isinstance(value, str) and value.strip() else []
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
 def _safe_load(ontology_field) -> dict | None:
     """Load an ontology that may already be a dict or a JSON string."""
     if isinstance(ontology_field, dict):
@@ -468,7 +612,7 @@ def _build_fallback_json(original_ontology: str) -> dict:
         },
         "classes": [],
         "relationships": [],
-        "rights_model": {"permissions": [], "duties": []},
+        "rights_model": {"permissions": [], "prohibitions": [], "duties": []},
         "legal_patterns": [],
         "example_instances": [],
     }

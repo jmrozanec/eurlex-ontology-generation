@@ -7,14 +7,26 @@ relations (grammar-constrained decoding). The same model validates revisions.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, StringConstraints, create_model
 
 from .vocabulary import OTHER_ACTION, Vocabulary, load_vocabulary
 
 PROVISIONS = ("article", "recital", "annex", "other")
 KINDS = ("class", "individual")
+
+# Upper bounds that make the grammar-constrained output finite. Without them a small
+# model can stay inside one string (or one list) until num_predict runs out.
+Name = Annotated[str, StringConstraints(max_length=100)]    # identifiers, labels
+Text = Annotated[str, StringConstraints(max_length=300)]    # descriptions
+Quote = Annotated[str, StringConstraints(max_length=600)]   # sentence copied from the text
+Unit = Annotated[str, StringConstraints(max_length=30)]
+
+
+# Verbatim span the element rests on; code locates it in the chunk and turns it
+# into a `source` with act offsets (utils/provenance.py). Capped like a description.
+EVIDENCE_HELP = "The sentence of the fragment this comes from, copied verbatim."
 
 
 def _lit(values) -> object:
@@ -22,20 +34,20 @@ def _lit(values) -> object:
 
 
 class ODRLAlignment(BaseModel):
-    core_entities: list[str]
-    extensions: list[str]
+    core_entities: list[Name] = Field(max_length=10)
+    extensions: list[Name] = Field(max_length=40)
 
 
 class LegalPattern(BaseModel):
-    pattern_name: str
-    description: str
-    entities_involved: list[str]
+    pattern_name: Name
+    description: Text
+    entities_involved: list[Name] = Field(max_length=20)
 
 
 class ExampleInstance(BaseModel):
-    entity: str
-    example_value: str = Field(description="Short value copied from the text.")
-    source_context: str = Field(description="The sentence the value comes from, copied from the text.")
+    entity: Name
+    example_value: Text = Field(description="Short value copied from the text.")
+    source_context: Quote = Field(description="The sentence the value comes from, copied from the text.")
 
 
 @lru_cache(maxsize=4)
@@ -45,52 +57,104 @@ def build_ontology_model(vocabulary_path: str | None = None) -> type[BaseModel]:
 
     OntologyClass = create_model(
         "OntologyClass",
-        name=(str, Field(description="CamelCase or snake_case name, no spaces.")),
+        name=(Name, Field(description="CamelCase or snake_case name, no spaces.")),
         type=(_lit(vocab.core_types), ...),
         is_a=(_lit(vocab.upper_names), Field(description="Upper-ontology parent.")),
         kind=(_lit(KINDS), Field(description="'individual' for one named thing (a country, an institution, a named fund); 'class' for a kind of thing.")),
-        description=(str, ...),
+        description=(Text, ...),
+        evidence=(Quote, Field("", description=EVIDENCE_HELP)),
     )
     Relationship = create_model(
         "Relationship",
-        source=(str, ...),
+        source=(Name, ...),
         relation=(_lit(vocab.relation_names), ...),
-        target=(str, ...),
-        description=(str, ""),
+        target=(Name, ...),
+        description=(Text, ""),
     )
     Constraint = create_model(
         "Constraint",
         left_operand=(_lit(vocab.left_operand_names), ...),
         operator=(_lit(vocab.operators), ...),
-        right_operand=(str, Field(description="Value copied from the text; dates as YYYY-MM-DD.")),
-        unit=(str, ""),
+        right_operand=(Name, Field(description="Value copied from the text; dates as YYYY-MM-DD.")),
+        unit=(Unit, ""),
     )
     rule_fields = dict(
         action=(_lit([*vocab.action_names, OTHER_ACTION]), Field(description="Canonical verb.")),
-        action_label=(str, Field(description="The action as worded in the text, snake_case, e.g. provide_financial_contribution.")),
-        party=(str, Field(description="Class or individual name of the party that holds the permission, prohibition or duty (ODRL assignee).")),
-        assigner=(str, Field("", description="Party that grants the permission or imposes the duty, if stated.")),
-        asset=(str, Field("", description="Class or individual name the action applies to.")),
+        action_label=(Name, Field(description="The action as worded in the text, snake_case, e.g. provide_financial_contribution.")),
+        party=(Name, Field(description="Class or individual name of the party that holds the permission, prohibition or duty (ODRL assignee).")),
+        assigner=(Name, Field("", description="Party that grants the permission or imposes the duty, if stated.")),
+        asset=(Name, Field("", description="Class or individual name the action applies to.")),
         provision=(_lit(PROVISIONS), Field("article", description="Where the rule is stated. Recitals are not binding.")),
-        constraints=(list[Constraint], Field(default_factory=list)),
+        constraints=(list[Constraint], Field(default_factory=list, max_length=6)),
+        evidence=(Quote, Field("", description=EVIDENCE_HELP)),
     )
     Rule = create_model("Rule", **rule_fields)
     RightsModel = create_model(
         "RightsModel",
-        permissions=(list[Rule], Field(default_factory=list)),
-        prohibitions=(list[Rule], Field(default_factory=list)),
-        duties=(list[Rule], Field(default_factory=list)),
+        permissions=(list[Rule], Field(default_factory=list, max_length=20)),
+        prohibitions=(list[Rule], Field(default_factory=list, max_length=20)),
+        duties=(list[Rule], Field(default_factory=list, max_length=20)),
     )
     return create_model(
         "OntologyExtraction",
-        ontology_name=(str, ...),
-        description=(str, ...),
+        ontology_name=(Name, ...),
+        description=(Text, ...),
         odrl_alignment=(ODRLAlignment, ...),
-        classes=(list[OntologyClass], ...),
-        relationships=(list[Relationship], Field(default_factory=list)),
+        classes=(list[OntologyClass], Field(..., max_length=40)),
+        relationships=(list[Relationship], Field(default_factory=list, max_length=30)),
         rights_model=(RightsModel, ...),
-        legal_patterns=(list[LegalPattern], Field(default_factory=list)),
-        example_instances=(list[ExampleInstance], Field(default_factory=list)),
+        legal_patterns=(list[LegalPattern], Field(default_factory=list, max_length=10)),
+        example_instances=(list[ExampleInstance], Field(default_factory=list, max_length=10)),
+    )
+
+
+def build_rules_model(vocabulary_path: str | None = None) -> type[BaseModel]:
+    """Schema of the rules-only pass: just the rights model (permissions,
+    prohibitions, duties), same Rule fields as the full extraction."""
+    return build_ontology_model(vocabulary_path).model_fields["rights_model"].annotation
+
+
+# Why a sentence or term the review flagged as missing is not added (the reviser
+# answers one item at a time, pipelines/ontology_revision/missing_items.py).
+RULE_DECLINE_CODES = ("already_covered", "no_addressee", "procedural_reference", "definition",
+                      "formal_clause", "descriptive_statement")
+CONCEPT_DECLINE_CODES = ("already_modelled", "provision_reference", "value_or_date", "not_an_entity",
+                         "too_generic")
+
+
+def _rule_and_class(vocabulary_path: str | None):
+    model = build_ontology_model(vocabulary_path)
+    rights = model.model_fields["rights_model"].annotation
+    rule = get_args(rights.model_fields["duties"].annotation)[0]
+    cls = get_args(model.model_fields["classes"].annotation)[0]
+    return rule, cls
+
+
+@lru_cache(maxsize=4)
+def build_missing_rule_model(vocabulary_path: str | None = None) -> type[BaseModel]:
+    """Answer for one sentence the ontology misses: the rule it states, or why none."""
+    rule, _ = _rule_and_class(vocabulary_path)
+    return create_model(
+        "MissingRuleAnswer",
+        decision=(Literal["add_rule", "not_a_rule"], ...),
+        rule=(rule | None, Field(None, description="The rule the sentence states (add_rule).")),
+        reason_code=(Literal[(*RULE_DECLINE_CODES, "none")], Field("none", description="Why no rule (not_a_rule).")),
+        covered_by=(Name, Field("", description="action_label of the existing rule (already_covered).")),
+        reason=(Text, ""),
+    )
+
+
+@lru_cache(maxsize=4)
+def build_missing_concept_model(vocabulary_path: str | None = None) -> type[BaseModel]:
+    """Answer for one term the ontology misses: the class to add, or why none."""
+    _, cls = _rule_and_class(vocabulary_path)
+    return create_model(
+        "MissingConceptAnswer",
+        decision=(Literal["add_class", "not_a_concept"], ...),
+        cls=(cls | None, Field(None, alias="class", description="The class or individual to add (add_class).")),
+        reason_code=(Literal[(*CONCEPT_DECLINE_CODES, "none")], Field("none", description="Why no class.")),
+        covered_by=(Name, Field("", description="Name of the existing class (already_modelled).")),
+        reason=(Text, ""),
     )
 
 

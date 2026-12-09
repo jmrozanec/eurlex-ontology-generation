@@ -16,8 +16,10 @@ def create_pipeline(**kwargs) -> Pipeline:
                     "params:ontology_export.fail_on_violation",
                     "params:ontology_export.run_reasoner",
                     "params:ontology_export.act_metadata_path",
+                    "unreviewed_ontology",              # catalog dataset (review layers)
                 ],
-                outputs=["ontology_rdf_graph", "shacl_report_graph", "ontology_export_summary"],
+                outputs=["ontology_rdf_graph", "shacl_report_graph", "ontology_export_summary",
+                         "unreviewed_rdf_graph"],
                 name="export_and_validate_node",
             ),
             node(
@@ -29,6 +31,8 @@ def create_pipeline(**kwargs) -> Pipeline:
                     "params:ontology_export.turtle_path",
                     "params:ontology_export.shacl_report_path",
                     "params:ontology_export.summary_path",
+                    "unreviewed_rdf_graph",
+                    "params:ontology_export.unreviewed_turtle_path",
                 ],
                 outputs="ontology_turtle_path",
                 name="persist_export_node",

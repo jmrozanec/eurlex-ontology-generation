@@ -1,10 +1,12 @@
-from pathlib import Path
 import json
+from pathlib import Path
 
 import pandas as pd
 
 from eurlex_ontology_generation.utils.ontology_merge_common.assembly import (
     assemble_merged_ontology,
+    check_coverage,
+    merge_coverage,
     validate_merged_ontology,
 )
 from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution import (
@@ -12,6 +14,7 @@ from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution im
     cluster_entities,
     extract_entities,
 )
+from eurlex_ontology_generation.utils.review_layers import chunk_verdict
 
 
 # Load one revisions partition file (data/04_feature/ontology_revisions/part_XXX.csv).
@@ -23,7 +26,9 @@ from eurlex_ontology_generation.utils.ontology_merge_common.entity_resolution im
 # When reviews_directory is given, each revision gets the verdict of its
 # latest review round as an `approved` column. The merge then records, for
 # every class and rule, how much of its support comes from approved chunks
-# (support.approved_chunks), so consumers can filter by confidence.
+# (support.approved_chunks): the refinement splits the ontology into a core and
+# an unreviewed layer on it (utils/review_layers.py). `review_verdict` keeps what
+# the latest review said (blocking codes, scores), to show why a chunk is out.
 def load_partition_revisions(part_id: int, revisions_directory: str,
                              reviews_directory: str | None = None,
                              exclude_unapproved: bool = False) -> pd.DataFrame:
@@ -34,8 +39,14 @@ def load_partition_revisions(part_id: int, revisions_directory: str,
     revisions = pd.read_csv(path, encoding="utf-8")
     if revisions.empty:
         raise ValueError(f"Revisions partition {path} is empty.")
+    # revisions are kept per (chunk, round): merge the latest round of each chunk
+    if "round" in revisions.columns:
+        revisions = (revisions.assign(_r=revisions["round"].fillna(0).astype(int))
+                     .sort_values("_r").drop_duplicates("chunk_id", keep="last")
+                     .drop(columns="_r").reset_index(drop=True))
 
     revisions["approved"] = False
+    revisions["review_verdict"] = json.dumps(chunk_verdict({}, False))
     review_path = Path(reviews_directory) / f"part_{part_id:03d}.csv" if reviews_directory else None
     if review_path and review_path.exists():
         reviews = pd.read_csv(review_path, encoding="utf-8")
@@ -48,6 +59,10 @@ def load_partition_revisions(part_id: int, revisions_directory: str,
         # round 0 reviewed the candidate, so only rounds >= 1 judge a revision
         reviewed_revision = latest.set_index("chunk_id")["round"] >= 1
         revisions["approved"] = revisions["chunk_id"].map(verdict & reviewed_revision).fillna(False)
+        by_chunk = {r["chunk_id"]: r for r in latest.astype(object).where(latest.notna(), None).to_dict("records")}
+        revisions["review_verdict"] = [
+            json.dumps(chunk_verdict(by_chunk.get(cid) or {}, bool(ok)), ensure_ascii=False)
+            for cid, ok in zip(revisions["chunk_id"], revisions["approved"])]
         if exclude_unapproved:
             revisions = revisions[revisions["approved"]].reset_index(drop=True)
 
@@ -56,12 +71,13 @@ def load_partition_revisions(part_id: int, revisions_directory: str,
 
 # Merge every ontology in this partition into a single one: extract
 # entities -> embed -> cluster -> canonicalize -> deterministic assembly.
-def merge_partition(
+def merge_partition(  # noqa: PLR0913
     revisions: pd.DataFrame,
     part_id: int,
     embedding_model: str,
     similarity_threshold: float,
     embedding_backend: dict | None = None,
+    fail_on_silent_loss: bool = True,
 ) -> tuple[dict, dict, pd.DataFrame]:
     entities = extract_entities(revisions)
     entities_with_clusters = cluster_entities(entities, embedding_model, similarity_threshold, embedding_backend)
@@ -71,15 +87,53 @@ def merge_partition(
         revisions, canonical_map, source_label=f"partition_{part_id:03d}"
     )
     provenance["validation_issues"] = validate_merged_ontology(merged)
+    attach_coverage(merged, provenance, fail_on_silent_loss)
+    provenance["chunk_reviews"] = chunk_reviews(revisions)
 
     return merged, provenance, cluster_report
+
+
+# Review verdict of every merged chunk (read by the refinement for the review layers)
+def chunk_reviews(revisions: pd.DataFrame) -> dict[str, dict]:
+    if "review_verdict" not in revisions.columns:
+        return {}
+    out = {}
+    for cid, value in zip(revisions["chunk_id"], revisions["review_verdict"]):
+        try:
+            out[str(cid)] = json.loads(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+# Coverage of the merge (every source concept -> canonical, or dropped with a reason).
+# The full report, with the concept mapping, goes to its own file (see
+# persist_coverage); the provenance keeps the summary.
+def attach_coverage(merged: dict, provenance: dict, fail_on_silent_loss: bool) -> dict:
+    coverage = merge_coverage(merged, provenance)
+    coverage["concept_mapping"] = provenance.pop("concept_mapping", [])
+    provenance["merge_coverage"] = coverage
+    check_coverage(coverage, fail_on_silent_loss)
+    return coverage
+
+
+def persist_coverage(provenance: dict, path: Path) -> None:
+    coverage = provenance.pop("merge_coverage", None)
+    if coverage is None:
+        return
+    provenance["merge_coverage_summary"] = {
+        k: coverage[k] for k in ("source_concepts", "mapped", "split", "dropped", "coverage",
+                                 "dropped_by_reason", "rules")}
+    provenance["merge_coverage_path"] = Path(path).as_posix()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 # Persist the partition-level merged ontology, its provenance report and
 # the cluster report (one row per canonical entity, useful to audit
 # which chunk-level names were merged together and tune the similarity
 # threshold).
-def persist_partition_merge(
+def persist_partition_merge(  # noqa: PLR0913
     merged_ontology: dict,
     provenance: dict,
     cluster_report: pd.DataFrame,
@@ -87,7 +141,10 @@ def persist_partition_merge(
     output_directory: str,
     provenance_directory: str,
     cluster_report_directory: str,
+    coverage_directory: str | None = None,
 ) -> str:
+    if coverage_directory:
+        persist_coverage(provenance, Path(coverage_directory) / f"part_{part_id:03d}.json")
     onto_path = Path(output_directory) / f"part_{part_id:03d}.json"
     onto_path.parent.mkdir(parents=True, exist_ok=True)
     onto_path.write_text(

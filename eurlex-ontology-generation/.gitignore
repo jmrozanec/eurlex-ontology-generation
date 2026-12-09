@@ -18,14 +18,18 @@ data/**
 # keep generated files from Kedro pipelines 03-08
 !data/03_primary/chunk_batch_manifest.csv
 !data/03_primary/chunk_partition_manifest.csv
-!data/03_primary/eurlex_chunks.csv
-!data/03_primary/eurlex_sample.csv
 
 !data/04_feature/**
 !data/05_model_input/**
 !data/06_models/**
 !data/07_model_output/**
 !data/08_reporting/**
+
+# ignore report file from the coding agent
+AGENTS.md
+CLAUDE.md
+PLAN.md
+PLAN_2.md
 
 # also keep all .gitkeep files
 !.gitkeep

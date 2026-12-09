@@ -4,14 +4,19 @@ Everything that can be verified mechanically is verified here, so the LLM
 judge only has to handle the semantic part of the review.
 """
 
+import hashlib
 import json
 import math
 import re
 from typing import Any
 
+from ...utils.deontic import covered, modal_sentences
 from ...utils.entity_linking import load_gazetteer
+from ...utils.eurlex_structure import NON_BINDING, section_of
+from ...utils.ontology_cleanup import action_ungrounded_reason, example_problem, party_far_from_action, rule_key
 from ...utils.ontology_normalize import type_entity
-from ...utils.vocabulary import OTHER_ACTION, load_vocabulary
+from ...utils.rule_checks import class_issues, rule_issues
+from ...utils.vocabulary import OTHER_ACTION, load_vocabulary, split_identifier
 
 # Keep this list aligned with the convention used in the ontology-generation prompt (see the system prompt of the judge)
 ODRL_CORE_NAMES = {
@@ -46,8 +51,38 @@ ODRL_CODES = {
     "gazetteer_type_mismatch",
     "rule_slot_type",
     "rights_model_empty",
+    "modal_without_rule",
     "placeholder_party",
     "undefined_entities",
+}
+# Uncovered deontic sentences reported per chunk (one finding each).
+MAX_MODAL_FINDINGS = 8
+
+# Checks of a rule against its own quoted sentence (utils/rule_checks.py): what the
+# repair step (utils/rule_repair.py) could not fix. Severity per code; codes not
+# listed are not reported here (asset_is_party is rule_slot_type already).
+SENTENCE_CHECK_SEVERITY = {
+    "modal_mismatch": "warning",
+    "entity_not_in_quote": "warning",
+    "operator_mismatch": "warning",
+    "party_is_asset": "warning",
+    "passive_agent": "warning",
+    "modal_ambiguous": "info",
+    "no_modal": "info",
+    "quote_header": "info",
+    "quote_not_in_text": "info",
+    "quote_fragment": "info",
+}
+SENTENCE_CHECK_FIX = {
+    "modal_mismatch": "Move the rule to the list its modal verb states (shall: duties, may: permissions, "
+                      "shall not: prohibitions).",
+    "entity_not_in_quote": "Use as party / asset the entities named in the rule's sentence, or quote the "
+                           "sentence that names them.",
+    "operator_mismatch": "Use the operator the wording states (by / not later than: lteq; from / not "
+                         "earlier than: gteq).",
+    "party_is_asset": "Party and asset are the same entity: the party is who acts, the asset what the "
+                      "action applies to.",
+    "passive_agent": "In 'shall be V-ed by X' the party is X.",
 }
 
 # Severity 'info' findings are reported (and feed the metrics) but never
@@ -246,14 +281,32 @@ def run_deterministic_checks(
             if isinstance(values, list):
                 defined.update(v for v in values if isinstance(v, str))
 
-    # 1. Empty rights model
-    if not list(_iter_rules(onto)):
+    # 1. Rules the text states but the ontology misses (utils/deontic.py).
+    #    Recitals and the preamble do not bind: an empty rights model is right there.
+    section = section_of(text)
+    rules = list(_iter_rules(onto))         # (kind, rule): a rule covers sentences of its kind
+    modal = modal_sentences(text) if section not in NON_BINDING else []
+    missing = [s for s in modal if not covered(s, rules)]
+    if not rules and section not in NON_BINDING:
         findings.append(
             _finding(
                 "rights_model_empty",
-                "warning",
-                "rights_model contains no permissions, prohibitions or duties.",
+                "warning" if modal else "info",
+                "rights_model contains no permissions, prohibitions or duties"
+                + (f", but the text has {len(modal)} sentence(s) stating one." if modal else "."),
                 "Add the permissions, prohibitions or duties expressed in the text to rights_model.",
+            )
+        )
+    for s in missing[:MAX_MODAL_FINDINGS]:
+        singular = s["kind"][:-1] if s["kind"] != "duties" else "duty"
+        findings.append(
+            _finding(
+                "modal_without_rule",
+                "warning",
+                f"The text states a {singular} ('{s['cue']}') that no rule covers: \"{s['sentence'][:300]}\"",
+                f"Add to {s['kind']} the rule stated by: \"{s['sentence'][:300]}\"",
+                data={"rule_kind": s["kind"], "cue": s["cue"], "sentence": s["sentence"],
+                      "chunk_start": s["start"], "chunk_end": s["end"]},
             )
         )
 
@@ -381,17 +434,18 @@ def run_deterministic_checks(
                     "uncontrolled_action", INFO,
                     f"{kind}: action '{rule.get('action_label') or action}' is not in the controlled action vocabulary.",
                 ))
-        # ground the wording the generator used, not the canonical verb
+        # ground the wording the generator used, not the canonical verb: the verb and
+        # every word of the object must appear in the text (a single shared word such as
+        # "financial" is not enough)
         grounded_on = rule.get("action_label") or action
         if isinstance(grounded_on, str) and grounded_on != OTHER_ACTION:
-            stems = [t[:5] for t in grounded_on.lower().split("_") if len(t) > 4]
-            if stems and not any(stem in text_lower for stem in stems):
+            why = action_ungrounded_reason(rule, text)
+            if why:
                 findings.append(
                     _finding(
                         "ungrounded_action",
                         "error",
-                        f"{kind}: action '{grounded_on}' has no support in the text "
-                        "(none of its words appear).",
+                        f"{kind}: action '{grounded_on}' has no support in the text ({why}).",
                         f"Remove action '{action}' or replace it with an "
                         "action expressed in the text.",
                         data={"rule_kind": kind, "action": action, "party": rule.get("party")},
@@ -448,6 +502,53 @@ def run_deterministic_checks(
                 )
             )
 
+    # 7. Examples that do not quote the text (placeholder, paraphrase, value not in the text)
+    for instance in _dicts(onto.get("example_instances")):
+        problem = example_problem(instance, text)
+        if problem:
+            findings.append(
+                _finding(
+                    "example_not_in_text",
+                    "warning",
+                    f"Example for entity '{instance.get('entity')}' does not quote the text ({problem}).",
+                    f"For entity '{instance.get('entity')}' copy example_value and source_context "
+                    "verbatim from the text, or remove the example.",
+                )
+            )
+
+    # 8. Identical rules repeated
+    seen_rules: set[str] = set()
+    for kind, rule in _iter_rules(onto):
+        key = rule_key(rule)
+        if key in seen_rules:
+            findings.append(
+                _finding(
+                    "duplicate_rule",
+                    "warning",
+                    f"{kind}: rule '{rule.get('action_label') or rule.get('action')}' is repeated.",
+                    "Remove the repeated rules.",
+                )
+            )
+        seen_rules.add(key)
+
+    # 9. Party mentioned nowhere near the action in the text (heuristic, warning only)
+    for kind, rule in _iter_rules(onto):
+        if party_far_from_action(rule, text):
+            findings.append(
+                _finding(
+                    "party_far_from_action",
+                    "warning",
+                    f"{kind}: party '{rule.get('party')}' is not mentioned near "
+                    f"'{rule.get('action_label') or rule.get('action')}' in the text.",
+                    "Check who actually holds this rule in the text.",
+                )
+            )
+
+    # 10. Rules and classes against their own sentence (utils/rule_checks.py). Recitals
+    #     have rule_from_recital instead; elements without a located source are skipped.
+    if section not in NON_BINDING:
+        findings += _sentence_findings(onto, text)
+
     # Remove exact duplicates, keep order
     seen = set()
     unique = []
@@ -458,6 +559,32 @@ def run_deterministic_checks(
             unique.append(finding)
 
     return onto, unique
+
+
+def _sentence_findings(onto: dict, text: str) -> list[dict]:
+    out = []
+    for kind, rule in _iter_rules(onto):
+        src = rule.get("source") if isinstance(rule.get("source"), dict) else {}
+        if src.get("match") in (None, "none"):
+            continue
+        label = rule.get("action_label") or rule.get("action")
+        for issue in rule_issues(kind, rule, {src.get("chunk_id"): text}):
+            severity = SENTENCE_CHECK_SEVERITY.get(issue["code"])
+            if severity:
+                out.append(_finding(
+                    issue["code"], severity,
+                    f"{kind}: rule '{label}': {issue['detail']} (sentence: \"{src.get('quote', '')[:200]}\")",
+                    SENTENCE_CHECK_FIX.get(issue["code"], ""),
+                    data={"rule_kind": kind, "action_label": label, "detail": issue["detail"]}))
+    for cls in _dicts(onto.get("classes")):
+        src = cls.get("source") if isinstance(cls.get("source"), dict) else {}
+        if src.get("match") in (None, "none"):
+            continue
+        if any(i["code"] == "entity_not_in_quote" for i in class_issues(cls, {src.get("chunk_id"): text})):
+            out.append(_finding("class_not_in_quote", "info",
+                                f"class '{cls.get('name')}' is not named in its sentence: \"{src.get('quote', '')[:200]}\"",
+                                "Quote the sentence that names the class."))
+    return out
 
 
 # Render findings for the judge prompt
@@ -513,11 +640,23 @@ def verify_weaknesses(
     for weakness in weaknesses:
         reasons = []
         claim = weakness.get("claim", "")
-        path = (weakness.get("json_path") or "").strip()
+        path = normalize_json_path(weakness.get("json_path") or "")
         quote = (weakness.get("quote") or "").strip()
         quote_norm = _norm(quote)
         path_found = True
         value_norm = ""
+
+        # "The ontology lacks X": content the text has and the ontology misses. It has
+        # no json_path by nature; it is kept when X is in the text and not yet modelled.
+        if _MISSING_CLAIM.search(claim):
+            term = _claimed_term(claim) or quote
+            why = _missing_term_problem(term, quote, onto, text_norm)
+            if why:
+                discarded.append({**weakness, "discard_reasons": [why]})
+            else:
+                kept.append({**weakness, "kind": "missing", "term": term,
+                             "evidence": _sentence_with(term if _norm(term) in text_norm else quote, text)})
+            continue
 
         if path:
             path_found, value = resolve_path(onto or {}, path)
@@ -534,10 +673,13 @@ def verify_weaknesses(
                     reasons.append(f"claims '{path}' is empty but it is not")
 
         if path_found:
+            # the quote may come from the ontology value or, for claims that the value
+            # contradicts the text, from the source text (at least a few words of it)
+            from_text = len(quote.split()) >= MIN_TEXT_QUOTE_WORDS and quote_norm in text_norm
             if not quote:
                 reasons.append("no supporting quote")
-            elif path and quote_norm not in value_norm:
-                reasons.append("quote not found in the value at json_path")
+            elif path and quote_norm not in value_norm and not from_text:
+                reasons.append("quote not found in the value at json_path nor in the source text")
             elif not path and quote_norm not in text_norm:
                 reasons.append("quote not found in the source text")
 
@@ -569,9 +711,173 @@ def verify_weaknesses(
         if reasons:
             discarded.append({**weakness, "discard_reasons": reasons})
         else:
-            kept.append(weakness)
+            kept.append({**weakness, "json_path": path} if path else weakness)
 
     return kept, discarded
+
+
+# ------------------------------------------------------------ missing content
+MIN_TEXT_QUOTE_WORDS = 3
+MAX_TO_ADD = 12
+_MISSING_CLAIM = re.compile(
+    r"\b(?:lacks?|lacking|missing|omits?|absent|"
+    r"(?:does|do)\s+not\s+(?:capture|represent|include|define|model|cover|mention)|"
+    r"fails?\s+to\s+(?:capture|represent|include|define|model|cover|mention)|"
+    r"(?:is|are)\s+not\s+(?:captured|represented|included|defined|modell?ed|covered))\b", re.I)
+_QUOTED_TERM = re.compile(r"[‘'\"“]([^’'\"”]{3,80})[’'\"”]")
+
+
+def normalize_json_path(path: str) -> str:
+    """'duties[0].action' -> 'rights_model.duties[0].action'; strips '$.' / 'ontology.'."""
+    p = (path or "").strip().strip("`")
+    p = re.sub(r"^(?:\$\.?|ontology\.)", "", p)
+    if re.match(r"(?:permissions|prohibitions|duties)\b", p):
+        p = "rights_model." + p
+    return p
+
+
+def _claimed_term(claim: str) -> str | None:
+    m = _QUOTED_TERM.search(claim or "")
+    return m.group(1).strip() if m else None
+
+
+def _class_names(onto: dict | None) -> set[str]:
+    return {_norm(c.get("name", "")) for c in _dicts((onto or {}).get("classes"))}
+
+
+def _is_modelled(term: str, onto: dict | None) -> bool:
+    """The term is already a class (same name, or all its words in one class name)."""
+    t = _norm(term)
+    if not t:
+        return False
+    words = {w for w in split_identifier(term) if len(w) >= 3}  # noqa: PLR2004
+    for c in _dicts((onto or {}).get("classes")):
+        name = _norm(c.get("name", ""))
+        if t == name or t in name:
+            return True
+        if words and words <= {w for w in split_identifier(c.get("name", ""))}:
+            return True
+    return False
+
+
+def _missing_term_problem(term: str, quote: str, onto: dict | None, text_norm: str) -> str | None:
+    if not term:
+        return "missing content without a term or quote"
+    if _norm(term) not in text_norm and not (quote and _norm(quote) in text_norm):
+        return "missing concept not in the source text"
+    if _is_modelled(term, onto):
+        return "missing concept is already in the ontology"
+    return None
+
+
+def _sentence_with(term: str, text: str) -> str:
+    """The sentence of `text` that contains `term` (case-insensitive), or ''."""
+    t = _norm(term)
+    for sentence in re.split(r"(?<=[.;:])\s+|\n", text or ""):
+        if t and t in _norm(sentence):
+            return sentence.strip()[:400]
+    return ""
+
+
+def to_add_id(kind: str, value: str) -> str:
+    """Stable id of a to_add item: the same term or sentence gets the same id in every
+    round, so the reviser's answer for it can be found again."""
+    return f"{kind[0]}_{hashlib.sha1(_norm(value).encode('utf-8')).hexdigest()[:10]}"
+
+
+def build_to_add(missing_concepts: list[str], grounded: list[dict], findings: list[dict],
+                 text: str) -> list[dict]:
+    """What the revision must add: concepts the reviewer found missing (verified),
+    and article sentences that state a rule no rule covers (modal_without_rule).
+    Each item has an `id`; the reviser answers it (to_add_resolution)."""
+    items, seen = [], set()
+    for term in list(missing_concepts) + [w["term"] for w in grounded if w.get("kind") == "missing"]:
+        key = _norm(term)
+        if key and key not in seen:
+            seen.add(key)
+            items.append({"id": to_add_id("concept", term), "kind": "concept", "term": term,
+                          "evidence": _sentence_with(term, text)})
+    for f in findings:
+        if f["code"] == "modal_without_rule" and f.get("data"):
+            sentence = f["data"]["sentence"]
+            items.append({"id": to_add_id("rule", sentence), "kind": "rule", "list": f["data"]["rule_kind"],
+                          "sentence": sentence, "cue": f["data"].get("cue")})
+    return items[:MAX_TO_ADD]
+
+
+def _resolution_by_id(resolution: list[dict] | None) -> dict[str, dict]:
+    return {r["id"]: r for r in resolution or [] if isinstance(r, dict) and r.get("id")}
+
+
+def _declined_finding(kind: str, what: str, res: dict) -> dict:
+    return _finding(
+        "missing_declined", "info",
+        f"The revision did not add the missing {kind} {what}: {res.get('reason_code')}"
+        + (f" ({res['reason'][:200]})" if res.get("reason") else "") + ".",
+        data={"id": res.get("id"), "kind": kind, "reason_code": res.get("reason_code"),
+              "actor": res.get("actor")})
+
+
+def check_to_add(onto: dict | None, to_add: list[dict], resolution: list[dict] | None = None) -> list[dict]:
+    """After a revision: concepts the revision had to add and did not. A concept the
+    reviser declined with an accepted reason (`resolution`, outcome declined) is
+    reported as info (missing_declined), not as missing_not_addressed. Rule sentences
+    are re-checked by modal_without_rule on the revised ontology (declined_rule_ids)."""
+    findings = []
+    by_id = _resolution_by_id(resolution)
+    classes = {c.get("name") for c in _dicts((onto or {}).get("classes"))}
+    for item in to_add or []:
+        if item.get("kind") != "concept":
+            continue
+        res = by_id.get(item.get("id") or to_add_id("concept", item.get("term", "")), {})
+        if _is_modelled(item.get("term", ""), onto) or (
+                res.get("outcome") == "added" and res.get("added") in classes):
+            continue
+        if res.get("outcome") == "declined":
+            findings.append(_declined_finding("concept", f"'{item.get('term')}'", res))
+            continue
+        findings.append(_finding(
+            "missing_not_addressed", "warning",
+            f"The revision did not add the missing concept '{item['term']}'.",
+            f"Add '{item['term']}' as a class grounded in: \"{item.get('evidence', '')[:200]}\"",
+            data=item,
+        ))
+    return findings
+
+
+def apply_declined_rules(findings: list[dict], resolution: list[dict] | None) -> list[dict]:
+    """modal_without_rule of a sentence the reviser declined with an accepted reason
+    (no addressee, procedural reference, ...) becomes info missing_declined: the
+    sentence has an answer, recorded with its reason, and no longer blocks approval."""
+    by_id = {i: r for i, r in _resolution_by_id(resolution).items()
+             if r.get("kind") == "rule" and r.get("outcome") == "declined"}
+    out = []
+    for f in findings:
+        sentence = (f.get("data") or {}).get("sentence")
+        res = by_id.get(to_add_id("rule", sentence)) if f["code"] == "modal_without_rule" and sentence else None
+        out.append(_declined_finding("rule", f"of \"{sentence[:200]}\"", res) if res else f)
+    return out
+
+
+def revision_brief(review: dict | str) -> str:
+    """The part of a review the reviser needs: verified weaknesses, amendments,
+    what to add, hallucinations. Discarded claims, scores and strengths stay out."""
+    if isinstance(review, str):
+        try:
+            review = json.loads(review)
+        except json.JSONDecodeError:
+            return review
+    if not isinstance(review, dict):
+        return json.dumps(review, ensure_ascii=False)
+    brief = {
+        "weaknesses": [{k: w.get(k) for k in ("claim", "json_path", "suggested_fix") if w.get(k)}
+                       for w in review.get("weaknesses") or [] if w.get("kind") != "missing"],
+        "suggested_amendments": review.get("suggested_amendments") or [],
+        "to_add": review.get("to_add") or [],
+        "hallucinations": review.get("hallucinations") or [],
+        "unsupported_concepts": review.get("unsupported_concepts") or [],
+    }
+    return json.dumps(brief, ensure_ascii=False)
 
 
 """
