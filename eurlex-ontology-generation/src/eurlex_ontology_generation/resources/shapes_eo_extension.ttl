@@ -1,0 +1,202 @@
+@prefix sh:   <http://www.w3.org/ns/shacl#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+@prefix odrl: <http://www.w3.org/ns/odrl/2/> .
+@prefix eo:   <https://w3id.org/eurlex-odrl/ontology#> .
+@prefix eosh: <https://w3id.org/eurlex-odrl/shapes#> .
+
+# SHACL shapes for the eo: extension (resources/eo_extension.ttl), layer L0 of the T17 build.
+# Run together with resources/shapes.ttl. Severity is set per shape (pySHACL reads it there).
+
+eosh: sh:declare [ sh:prefix "eo" ; sh:namespace "https://w3id.org/eurlex-odrl/ontology#"^^xsd:anyURI ] ,
+  [ sh:prefix "odrl" ; sh:namespace "http://www.w3.org/ns/odrl/2/"^^xsd:anyURI ] ,
+  [ sh:prefix "rdf" ; sh:namespace "http://www.w3.org/1999/02/22-rdf-syntax-ns#"^^xsd:anyURI ] .
+
+# ------------------------------------------------------------ exceptions (T5)
+eosh:OverrideShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:overrides ;
+  sh:property [
+    sh:path eo:overrides ; sh:nodeKind sh:IRI ;
+    sh:or ( [ sh:class odrl:Permission ] [ sh:class odrl:Prohibition ] [ sh:class odrl:Duty ] ) ;
+    sh:message "eo:overrides must point to an ODRL rule." ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "eo:overrides cycle: a rule overrides itself directly or through a chain." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this WHERE { $this eo:overrides+ $this . }""" ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "eo:overrides links rules of two different policies." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this ?value WHERE {
+        $this eo:overrides ?value .
+        FILTER NOT EXISTS { ?pol odrl:permission|odrl:prohibition|odrl:obligation $this .
+                            ?pol odrl:permission|odrl:prohibition|odrl:obligation ?value . }
+      }""" ] .
+
+eosh:OverrideQualityShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:overrides ;
+  sh:severity sh:Warning ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Override between rules with different actions or assignees: check that the two rules really conflict." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this ?value WHERE {
+        $this eo:overrides ?value .
+        { $this odrl:action ?a1 . ?value odrl:action ?a2 . FILTER (?a1 != ?a2) }
+        UNION
+        { FILTER NOT EXISTS { $this odrl:assignee ?p . ?value odrl:assignee ?p } }
+      }""" ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "A permission overrides a permission: two permissions cannot conflict." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this ?value WHERE {
+        $this a odrl:Permission ; eo:overrides ?value . ?value a odrl:Permission .
+      }""" ] .
+
+eosh:UnresolvedConflictShape
+  a sh:NodeShape ;
+  sh:targetClass odrl:Permission ;
+  sh:severity sh:Warning ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Permission and prohibition in one policy share action, assignee and target but no eo:overrides link says which wins." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this ?value WHERE {
+        ?pol odrl:permission $this ; odrl:prohibition ?value .
+        $this odrl:action ?a ; odrl:assignee ?p ; odrl:target ?t .
+        ?value odrl:action ?a ; odrl:assignee ?p ; odrl:target ?t .
+        FILTER NOT EXISTS { $this eo:overrides ?value }
+        FILTER NOT EXISTS { ?value eo:overrides $this }
+      }""" ] .
+
+eosh:DefeaterShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:strength ;
+  sh:property [
+    sh:path eo:strength ; sh:maxCount 1 ; sh:in ( eo:defeasible eo:strict eo:defeater ) ;
+    sh:message "eo:strength must be one of eo:defeasible, eo:strict, eo:defeater." ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "A defeater must override at least one rule (it only blocks another rule)." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this WHERE {
+        $this eo:strength eo:defeater .
+        FILTER NOT EXISTS { $this eo:overrides ?r }
+      }""" ] .
+
+eosh:PolicyConflictShape
+  a sh:NodeShape ;
+  sh:targetClass odrl:Set ;
+  sh:severity sh:Warning ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Policy holds an eo:overrides link but no odrl:conflict eo:priority: under the ODRL default (invalid) the policy is void." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this WHERE {
+        $this odrl:permission|odrl:prohibition|odrl:obligation ?r . ?r eo:overrides ?q .
+        FILTER NOT EXISTS { $this odrl:conflict eo:priority }
+      }""" ] .
+
+eosh:DerogationShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:derogatesFrom ;
+  sh:property [
+    sh:path eo:derogatesFrom ; sh:nodeKind sh:IRI ;
+    sh:pattern "^(http://publications\\.europa\\.eu/resource/celex/|http://data\\.europa\\.eu/eli/)" ;
+    sh:message "eo:derogatesFrom must point to a CELEX or ELI IRI." ] .
+
+eosh:DerogationQualityShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:derogatesFrom ;
+  sh:severity sh:Warning ;
+  sh:property [
+    sh:path eo:derogatedProvision ; sh:minCount 1 ;
+    sh:message "Derogation without the derogated provision (eo:derogatedProvision)." ] .
+
+# ------------------------------------------------------------ ODRL logical constraints (alternatives)
+eosh:LogicalConstraintShape
+  a sh:NodeShape ;
+  sh:targetClass odrl:LogicalConstraint ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "A logical constraint uses exactly one operand property (odrl:or, odrl:xone, odrl:and, odrl:andSequence) with two or more constraints." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this WHERE {
+        $this a odrl:LogicalConstraint .
+        OPTIONAL { $this ?op ?m . FILTER (?op IN (odrl:or, odrl:xone, odrl:and, odrl:andSequence)) }
+      } GROUP BY $this HAVING (COUNT(DISTINCT ?op) != 1 || COUNT(DISTINCT ?m) < 2)""" ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "A member of a logical constraint must be an odrl:Constraint." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this ?value WHERE {
+        $this odrl:or|odrl:xone|odrl:and|odrl:andSequence ?value .
+        FILTER NOT EXISTS { ?value a odrl:Constraint }
+      }""" ] .
+
+# ------------------------------------------------------------ validity (T6)
+eosh:ValidityStatementShape
+  a sh:NodeShape ;
+  sh:targetClass eo:ValidityStatement ;
+  sh:property [
+    sh:path eo:validityKind ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:in ( eo:entryIntoForce eo:application eo:endOfValidity ) ;
+    sh:message "A validity statement needs exactly one eo:validityKind (entry into force, application, end of validity)." ] ;
+  sh:property [
+    sh:path eo:validityOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:message "A validity statement is about exactly one act or rule (eo:validityOf IRI)." ] ;
+  sh:property [
+    sh:path eo:onDate ; sh:maxCount 1 ; sh:datatype xsd:date ;
+    sh:message "eo:onDate must be one xsd:date." ] ;
+  sh:or ( [ sh:path eo:onDate ; sh:minCount 1 ] [ sh:path eo:dateExpression ; sh:minCount 1 ] ) ;
+  sh:message "A validity statement needs a date or the wording that fixes it." .
+
+# ------------------------------------------------------------ amendments (T6)
+eosh:AmendmentShape
+  a sh:NodeShape ;
+  sh:targetClass eo:Amendment ;
+  sh:property [
+    sh:path eo:amendingAct ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:pattern "^(http://publications\\.europa\\.eu/resource/celex/|http://data\\.europa\\.eu/eli/)" ;
+    sh:message "An amendment needs exactly one amending act (CELEX or ELI IRI)." ] ;
+  sh:property [
+    sh:path eo:amendedAct ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:pattern "^(http://publications\\.europa\\.eu/resource/celex/|http://data\\.europa\\.eu/eli/)" ;
+    sh:message "An amendment needs exactly one amended act (CELEX or ELI IRI)." ] ;
+  sh:property [
+    sh:path eo:amendmentOperation ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+    sh:pattern "^http://publications\\.europa\\.eu/resource/authority/fd_375/" ;
+    sh:message "An amendment needs exactly one operation from the fd_375 authority table." ] ;
+  sh:property [
+    sh:path eo:introducesRule ;
+    sh:or ( [ sh:class odrl:Permission ] [ sh:class odrl:Prohibition ] [ sh:class odrl:Duty ] ) ;
+    sh:message "eo:introducesRule must point to an ODRL rule." ] ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "An act amends itself." ;
+    sh:prefixes eosh: ;
+    sh:select """SELECT $this WHERE { $this eo:amendingAct ?a ; eo:amendedAct ?a . }""" ] .
+
+eosh:AmendmentQualityShape
+  a sh:NodeShape ;
+  sh:targetClass eo:Amendment ;
+  sh:severity sh:Warning ;
+  sh:property [
+    sh:path eo:amendedLocation ; sh:minCount 1 ;
+    sh:message "Amendment without the amended location." ] .
+
+# ------------------------------------------------------------ provenance of gold statements
+eosh:GoldProvenanceShape
+  a sh:NodeShape ;
+  sh:targetSubjectsOf eo:goldId ;
+  sh:property [ sh:path eo:goldId ; sh:minCount 1 ; sh:maxCount 1 ;
+                sh:message "A gold statement carries exactly one eo:goldId." ] ;
+  sh:property [ sh:path eo:quote ; sh:minCount 1 ;
+                sh:message "A gold statement carries the quote it rests on (eo:quote)." ] ;
+  sh:property [ sh:path eo:source ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "gold" ) ;
+                sh:message "A statement with eo:goldId must have eo:source 'gold'." ] .

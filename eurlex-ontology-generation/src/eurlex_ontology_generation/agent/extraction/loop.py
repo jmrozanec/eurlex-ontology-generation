@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ...nonfit.log import NonFitLog
 from ...utils.entity_linking import load_gazetteer
 from ...utils.llm_client import ChatTurn, llm_chat_messages
 from ...utils.ontology_normalize import normalize_chunk_ontology
@@ -38,7 +39,7 @@ You work on one chunk of an EU act at a time, with tools. The chunk text is in t
 - Extract rules ONLY from the current chunk. A rule whose sentence is in a neighbouring chunk belongs to that chunk, not this one. Do not repeat rules memory_read lists as already extracted.
 - Before submitting, note for later chunks anything they will need (memory_write): definitions, canonical entity names, open cross-references.
 - Skills hold procedures for recurring legal patterns; load_skill reads one when its description fits.
-- Finish by calling submit_ontology with the complete ontology object. Do not answer in plain text. If the submission comes back with problems, fix them and submit again.
+- Finish by calling submit_ontology with the complete ontology object. Do not answer in plain text. If the submission comes back with problems, fix them and submit again.{nonfit_line}
 
 LESSONS FROM EARLIER WORK
 {lessons}
@@ -46,6 +47,9 @@ LESSONS FROM EARLIER WORK
 SKILLS (load_skill <name> for the full procedure)
 {skills}
 """
+
+NONFIT_LINE = """
+- When a provision of the current chunk does not fit the rule schema (an exception or derogation, a condition inside a condition, a sanction, an amendment of another act, a date of validity or application), call report_nonfit with its verbatim quote instead of forcing it into a `condition` constraint or action `other`. Still extract what the schema can express. Put report_nonfit calls in the same turn as other tool calls (e.g. with submit_ontology)."""
 
 CHUNK_SUFFIX = """
 
@@ -69,7 +73,13 @@ class AgentConfig:
     skills_dir: str | None = None
     memory_dir: str | None = None
     traces_dir: str | None = None
+    nonfit_tool: bool = False                       # offer report_nonfit (T16); off = the A2 tool set (default:
+                                                    # it lowered hard-case recall in P1, so unscored runs only)
+    nonfit_dir: str | None = None                   # <CELEX>.jsonl non-fit log, as nonfit.scan writes
+    run_name: str = ""                              # written into each non-fit record
     llm: Callable[..., ChatTurn] | None = None      # (messages, tools, tool_choice) -> ChatTurn
+    eo_constructs: tuple[str, ...] = ()              # T16 P4: approved extension constructs; () = the A2 schema
+    eo_guidance: str = ""                            # system-prompt section describing them (nonfit.catalog.guidance)
 
 
 @dataclass
@@ -91,6 +101,8 @@ class ChunkResult:
     cache_hit_tokens: int = 0
     done_reason: str = ""       # finish reason of the last LLM turn
     skills_loaded: list = field(default_factory=list)
+    nonfit_reports: int = 0     # report_nonfit calls recorded
+    nonfit_refused: int = 0     # report_nonfit calls refused (bad quote, category, ...)
     library_hash: str = ""
     seconds: float = 0.0
     detail: str = ""
@@ -119,26 +131,34 @@ class _Trace:
 
 
 def run_chunk(act: Act, chunk_id: str, cfg: AgentConfig, *, library: Library | None = None,
-              memory: ActMemory | None = None) -> ChunkResult:
+              memory: ActMemory | None = None, nonfit: NonFitLog | None = None) -> ChunkResult:
     started = time.time()
     library = library or Library(cfg.skills_dir)
     memory = memory or ActMemory(act.celex, cfg.memory_dir)
     memory.forget_chunk(chunk_id)
+    if cfg.nonfit_tool:
+        nonfit = nonfit or NonFitLog(act.celex, cfg.nonfit_dir)
+        nonfit.forget_chunk(chunk_id)
+    else:
+        nonfit = None
     vocab = load_vocabulary(cfg.vocabulary_path)
     gazetteer = load_gazetteer(vocabulary_path=cfg.vocabulary_path)
-    schema_model = build_ontology_model(cfg.vocabulary_path)
+    schema_model = build_ontology_model(cfg.vocabulary_path, tuple(cfg.eo_constructs))
     chunk = act.chunks[act.index_of(chunk_id)]
     st = EpisodeState(act=act, chunk=chunk, memory=memory, library=library, vocab=vocab,
-                      gazetteer=gazetteer, schema_model=schema_model, max_submits=cfg.max_submits)
+                      gazetteer=gazetteer, schema_model=schema_model, max_submits=cfg.max_submits,
+                      nonfit=nonfit, run_name=cfg.run_name)
     res = ChunkResult(chunk_id=chunk_id, CELEX=act.celex, status="", ontology=None, normalized=None,
                       library_hash=library.content_hash())
     llm = cfg.llm or _default_llm(cfg)
-    tools = tool_specs(schema_model)
+    tools = tool_specs(schema_model, nonfit_tool=cfg.nonfit_tool)
+    enabled = {t["function"]["name"] for t in tools}
     trace = _Trace(cfg.traces_dir, chunk_id)
 
     system = render_prompt(cfg.system_prompt, cfg.vocabulary_path) + AGENT_SECTION.format(
-        lessons=library.lessons_text(), skills=library.index_text())
-    user = render_prompt(cfg.user_prompt_template, cfg.vocabulary_path, text=chunk["chunk_text"]) + CHUNK_SUFFIX.format(
+        lessons=library.lessons_text(), skills=library.index_text(),
+        nonfit_line=NONFIT_LINE if cfg.nonfit_tool else "") + (cfg.eo_guidance or "")
+    user =render_prompt(cfg.user_prompt_template, cfg.vocabulary_path, text=chunk["chunk_text"]) + CHUNK_SUFFIX.format(
         chunk_id=chunk_id, position=act.index_of(chunk_id) + 1, total=len(act.chunks),
         celex=act.celex, act_type=act.act_type)
     messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -176,7 +196,7 @@ def run_chunk(act: Act, chunk_id: str, cfg: AgentConfig, *, library: Library | N
                     res.unparsable_calls += 1
                     out = f"error: {call.parse_error}. Send the arguments again as valid JSON."
                 else:
-                    out = call_tool(st, call.name, call.args)
+                    out = call_tool(st, call.name, call.args, enabled)
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": out})
                 trace.add(event="tool", name=call.name, result=out[:4000], result_chars=len(out))
             if st.accepted is not None or st.submits >= cfg.max_submits:
@@ -187,6 +207,11 @@ def run_chunk(act: Act, chunk_id: str, cfg: AgentConfig, *, library: Library | N
         trace.add(event="error", detail=res.detail)
 
     res.submits, res.skills_loaded, res.findings = st.submits, st.skills_loaded, st.last_findings
+    res.nonfit_reports, res.nonfit_refused = st.nonfit_reports, len(st.nonfit_refused)
+    if nonfit is not None:
+        nonfit.save()
+        trace.add(event="nonfit", reports=st.nonfit_reports, refused=st.nonfit_refused,
+                  records=len(nonfit.own(chunk_id)))
     final = st.accepted if st.accepted is not None else st.last_valid
     if st.accepted is not None:
         res.status = st.final_status
@@ -209,5 +234,6 @@ def run_act(act: Act, chunk_ids: list[str], cfg: AgentConfig) -> list[ChunkResul
     """Run the agent over the given chunks of one act, in the act's chunk order."""
     library = Library(cfg.skills_dir)
     memory = ActMemory(act.celex, cfg.memory_dir)
+    nonfit = NonFitLog(act.celex, cfg.nonfit_dir) if cfg.nonfit_tool else None
     order = sorted(chunk_ids, key=act.index_of)
-    return [run_chunk(act, cid, cfg, library=library, memory=memory) for cid in order]
+    return [run_chunk(act, cid, cfg, library=library, memory=memory, nonfit=nonfit) for cid in order]

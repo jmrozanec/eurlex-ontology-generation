@@ -22,6 +22,7 @@ import pandas as pd
 from ...agent.extraction import AgentConfig, run_act
 from ...agent.extraction.tools import Act
 from ...utils.persist import append_dedup_csv
+from ...utils.provenance import attach_provenance
 
 ACCEPTED = ("accepted", "accepted_with_warnings")
 
@@ -76,14 +77,34 @@ def agent_extract_batch(
         seed=agent.get("seed"), max_steps=agent.get("max_steps", 12), max_tokens=agent.get("max_tokens", 8192),
         max_submits=agent.get("max_submits", 3), vocabulary_path=vocabulary_path,
         skills_dir=agent.get("skills_dir"), memory_dir=agent.get("memory_dir"),
-        traces_dir=agent.get("traces_dir"), llm=llm)
+        traces_dir=agent.get("traces_dir"), nonfit_tool=agent.get("nonfit_tool", False),
+        nonfit_dir=agent.get("nonfit_dir"), run_name=agent.get("run_name", "") or "", llm=llm)
+    catalog_version = ""
+    if agent.get("eo_catalog_dir"):                # T16 P4: approved extension constructs
+        from ...nonfit.catalog import guidance, load_catalog
+        catalog = load_catalog(agent["eo_catalog_dir"])
+        cfg.eo_constructs, cfg.eo_guidance, catalog_version = tuple(catalog.constructs), guidance(catalog), catalog.version
+    only = set(agent.get("only_chunks") or [])     # re-extract a subset (e.g. chunks with affected cases)
 
     acts = load_acts(batch, partition_manifest, batch_id, batch_group_size)
     texts = dict(zip(batch["chunk_id"], batch["chunk_text"]))
     results = []
     for celex, act in acts.items():
-        ids = [c for c in batch.loc[batch["CELEX"] == celex, "chunk_id"]]
-        results += run_act(act, ids, cfg)
+        ids = [c for c in batch.loc[batch["CELEX"] == celex, "chunk_id"] if not only or c in only]
+        if ids:
+            results += run_act(act, ids, cfg)
+
+    # The agent's final ontology gets the same `source` (CELEX, chunk, article, offsets,
+    # quoted span) as a pipeline candidate (ontology_generation), so its elements reach the
+    # merge and the export with their evidence. In place on the normalized ontology only:
+    # the submitted ontology, which the scorer reads for agent runs, is not changed.
+    segments = dict(zip(batch["chunk_id"], batch["segments"])) if "segments" in batch else {}
+    for r in results:
+        if r.normalized is not None and isinstance(texts.get(r.chunk_id), str):
+            seg = segments.get(r.chunk_id)
+            events = attach_provenance(r.normalized, texts[r.chunk_id], celex=r.CELEX, chunk_id=r.chunk_id,
+                                       segments=json.loads(seg) if isinstance(seg, str) and seg else None)
+            r.normalization_changes = list(r.normalization_changes or []) + events
 
     cand, rev, revw = [], [], []
     for r in results:
@@ -97,7 +118,9 @@ def agent_extract_batch(
                      "cache_hit_tokens": r.cache_hit_tokens, "agent_status": r.status, "agent_steps": r.steps,
                      "agent_submits": r.submits, "agent_tool_calls": r.tool_calls,
                      "agent_unparsable_calls": r.unparsable_calls, "agent_repaired_calls": r.repaired_calls,
+                     "agent_nonfit_reports": r.nonfit_reports, "agent_nonfit_refused": r.nonfit_refused,
                      "skills_loaded": ";".join(r.skills_loaded), "library_hash": r.library_hash,
+                     "eo_catalog": catalog_version,
                      "seconds": r.seconds, "detail": r.detail})
         rev.append({**common, "round": 1, "text": texts[r.chunk_id], "done_reason": r.done_reason,
                     "prompt_tokens": r.prompt_tokens, "output_tokens": r.output_tokens, "ontology": normalized,

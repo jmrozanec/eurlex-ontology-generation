@@ -43,6 +43,22 @@ def test_api_env_repair_follows_the_api_backend(tmp_path, monkeypatch):
     assert _params(tmp_path / "conf", "base")["ontology_generation"]["repair"] == base["ontology_generation"]["repair"]
 
 
+def test_api_env_repair_on_claude(tmp_path, monkeypatch):
+    """make_api_env.py's backend text is a template (Claude's thinking line per model); the repair
+    check still gets the Claude profile exactly as written to the env's globals."""
+    shutil.copytree(ROOT / "conf" / "base", tmp_path / "conf" / "base")
+    monkeypatch.chdir(tmp_path)
+    script.main(["--env", "api_test", "--backend", "claude", "--model", "claude-sonnet-5-5"])
+    params = _params(tmp_path / "conf", "api_test")
+    assert params["ontology_generation"]["llm_backend"]["provider"] == "anthropic"
+    for step in ("ontology_generation", "ontology_revision"):
+        llm = params[step]["repair"]["llm"]
+        assert llm["model"] == "claude-sonnet-5-5"
+        assert llm["llm_backend"]["provider"] == "anthropic"
+        assert llm["llm_backend"]["api_key_env"] == "ANTHROPIC_API_KEY"
+        assert llm["llm_backend"]["thinking"] == {"type": "between_tools"}
+
+
 def test_repair_model_can_differ(tmp_path, monkeypatch):
     shutil.copytree(ROOT / "conf" / "base", tmp_path / "conf" / "base")
     monkeypatch.chdir(tmp_path)

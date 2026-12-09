@@ -1,25 +1,27 @@
 """
-This module contains example tests for a Kedro project.
-Tests should be placed in ``src/tests``, in modules that mirror your
-project's structure, and in files named test_*.py.
+The project's pipelines register with Kedro.
+
+Replaces Kedro's template test (`test_kedro_run_no_pipeline`), which ran the default
+pipeline and expected "Pipeline contains no nodes": true only for an empty template. With
+the project's pipelines it ran the whole default pipeline and failed on the first node
+needing data (on a fresh checkout: "No partition merges found in
+data/05_model_input/ontology_merges_partition").
 """
-import pytest
 from pathlib import Path
-from kedro.framework.session import KedroSession
+
+from kedro.framework.project import pipelines
 from kedro.framework.startup import bootstrap_project
 
-# The tests below are here for the demonstration purpose
-# and should be replaced with the ones testing the project
-# functionality
+EXPECTED = {
+    "__default__", "chunk_batching", "chunk_storage", "eurlex_chunking", "eurlex_ingestion",
+    "ontology_agent", "ontology_export", "ontology_generation", "ontology_merge_global",
+    "ontology_merge_partition", "ontology_refinement", "ontology_review", "ontology_revision",
+}
+
 
 class TestKedroRun:
-    def test_kedro_run_no_pipeline(self):
-    # This example test expects a pipeline run failure, since
-    # the default project template contains no pipelines.
+    def test_project_pipelines_register(self):
         bootstrap_project(Path.cwd())
-
-        with pytest.raises(Exception) as excinfo:
-            with KedroSession.create(project_path=Path.cwd()) as session:
-                session.run()
-
-        assert "Pipeline contains no nodes" in str(excinfo.value)
+        assert EXPECTED <= set(pipelines)
+        for name in EXPECTED - {"__default__"}:
+            assert pipelines[name].nodes, f"pipeline {name} has no nodes"

@@ -301,6 +301,111 @@ def test_unknown_tool_and_bad_args_are_reported(tmp_path):
     assert "unknown tool" in r[0] and "bad arguments" in r[1] and "not a chunk" in r[2]
 
 
+# ------------------------------------------------------ report_nonfit (T16 P1)
+DEROGATION = "By way of derogation from Article 2(1), Member States may postpone the notification."
+
+
+def nonfit_cfg(tmp_path, llm, **kw):
+    kw.setdefault("nonfit_tool", True)
+    return cfg(tmp_path, llm, nonfit_dir=str(tmp_path / "nonfit_log"), run_name="t", **kw)
+
+
+def test_nonfit_tool_is_off_by_default(tmp_path):
+    llm = FakeLLM([], default=submit(onto()))
+    run_chunk(make_act(), "32099L0001_2", cfg(tmp_path, llm))
+    assert "report_nonfit" not in llm.calls[0]["tool_names"]
+    assert "report_nonfit" not in llm.calls[0]["messages"][0]["content"]
+
+
+def read_log(tmp_path):
+    from eurlex_ontology_generation.nonfit.record import read_jsonl
+    p = tmp_path / "nonfit_log" / "32099L0001.jsonl"
+    return read_jsonl(p) if p.exists() else []
+
+
+def test_report_nonfit_validates_records_and_leaves_the_submission_alone(tmp_path):
+    rep = lambda **a: ("report_nonfit", {"why": "derogation from another rule", **a})   # noqa: E731
+    sub = onto(kind="permissions", action_label="postpone_notification", asset="notification")
+    llm = FakeLLM([[
+        rep(category="exception", quote=DEROGATION, suggested_term="lrml:Override"),
+        rep(category="validity", quote="Member States may postpone the notification", suggested_term="Some Term"),
+        rep(category="sanction", quote="Member States shall notify the Commission of the measures"),  # chunk 2
+        rep(category="loophole", quote=DEROGATION),
+        rep(category="exception", quote="Member States"),
+        ("report_nonfit", {"category": "exception", "quote": DEROGATION, "why": " "}),
+        rep(category="exception", quote=DEROGATION.upper(), suggested_term="new", why="same quote, new reason"),
+    ], submit(sub)], default=submit(sub))
+    res = run_chunk(make_act(), "32099L0001_3", nonfit_cfg(tmp_path, llm))
+    r = tool_results(llm.calls[1]["messages"])
+    assert r[0].startswith("recorded.") and "suggested_term ignored" in r[1]
+    assert "not verbatim" in r[2] and "category must be one of" in r[3] and "at least 4 words" in r[4]
+    assert "`why`" in r[5] and r[6].startswith("updated the earlier report")
+    assert (res.nonfit_reports, res.nonfit_refused) == (3, 4)
+
+    log = read_log(tmp_path)
+    assert sorted((x.category, x.suggested_term) for x in log) == [("exception", "new"), ("validity", "")]
+    assert all(x.detector == "report_nonfit" and x.anchored and x.article == "Art. 3" and x.run == "t"
+               and x.chunk_id == "32099L0001_3" for x in log)
+    # the side channel never reaches what is submitted: same ontology as a run without any report
+    plain = run_chunk(make_act(), "32099L0001_3", cfg(tmp_path / "b", FakeLLM([], default=submit(sub))))
+    assert res.ontology == plain.ontology and res.status == plain.status
+    trace = [json.loads(x) for x in (tmp_path / "traces" / "32099L0001_3.jsonl").read_text(encoding="utf-8").splitlines()]
+    nf = next(t for t in trace if t["event"] == "nonfit")
+    assert nf["refused"] == ["not_anchored", "category", "short_quote", "why"] and nf["records"] == 2
+
+
+def test_rerunning_a_chunk_replaces_only_its_own_nonfit_records(tmp_path):
+    from eurlex_ontology_generation.nonfit.record import NonFitRecord, write_jsonl
+    keep = [NonFitRecord(run="t", CELEX="32099L0001", chunk_id="32099L0001_3", category="exception",
+                         detector="text_cue", quote=DEROGATION, anchored=True),
+            NonFitRecord(run="t", CELEX="32099L0001", chunk_id="32099L0001_2", category="validity",
+                         detector="report_nonfit", quote="by 31 December 2019", anchored=True)]
+    write_jsonl(keep, tmp_path / "nonfit_log" / "32099L0001.jsonl")
+    sub = submit(onto(kind="permissions", action_label="postpone_notification", asset="notification"))
+
+    def answer(messages, tool_choice):
+        if not any(m.get("role") == "tool" for m in messages):
+            return [("report_nonfit", {"category": "exception", "quote": DEROGATION, "why": "run-specific why"})]
+        return sub
+    for _ in range(2):
+        run_chunk(make_act(), "32099L0001_3", nonfit_cfg(tmp_path, FakeLLM([], default=answer)))
+    log = read_log(tmp_path)
+    assert sorted((x.chunk_id, x.detector) for x in log) == [
+        ("32099L0001_2", "report_nonfit"), ("32099L0001_3", "report_nonfit"), ("32099L0001_3", "text_cue")]
+
+    # a rerun in which the agent reports nothing drops the chunk's earlier report
+    run_chunk(make_act(), "32099L0001_3", nonfit_cfg(tmp_path, FakeLLM([], default=sub)))
+    assert [(x.chunk_id, x.detector) for x in read_log(tmp_path) if x.chunk_id == "32099L0001_3"] == [
+        ("32099L0001_3", "text_cue")]
+
+
+def test_run_act_shares_one_nonfit_log(tmp_path):
+    def answer(messages, tool_choice):
+        if not any(m.get("role") == "tool" for m in messages):
+            quote = DEROGATION if "chunk 3 of 3" in messages[1]["content"] else "notify the Commission of the measures"
+            return [("report_nonfit", {"category": "exception" if "derogation" in quote else "validity",
+                                       "quote": quote, "why": "w"})]
+        return submit(onto())
+    run_act(make_act(), ["32099L0001_2", "32099L0001_3"], nonfit_cfg(tmp_path, FakeLLM([], default=answer)))
+    assert sorted(x.chunk_id for x in read_log(tmp_path)) == ["32099L0001_2", "32099L0001_3"]
+
+
+def test_nonfit_tool_off_is_the_a2_tool_set(tmp_path):
+    llm = FakeLLM([[("report_nonfit", {"category": "exception", "quote": DEROGATION, "why": "w"})]],
+                  default=submit(onto()))
+    res = run_chunk(make_act(), "32099L0001_3", nonfit_cfg(tmp_path, llm, nonfit_tool=False))
+    assert "report_nonfit" not in llm.calls[0]["tool_names"]
+    assert "report_nonfit" not in llm.calls[0]["messages"][0]["content"]
+    assert "unknown tool" in tool_results(llm.calls[1]["messages"])[0]
+    assert res.nonfit_reports == 0 and read_log(tmp_path) == []
+    assert sorted(s["function"]["name"] for s in tool_specs(build_ontology_model(), nonfit_tool=False)) == \
+        sorted(set(HANDLERS) - {"report_nonfit"})
+
+    on = FakeLLM([], default=submit(onto()))
+    run_chunk(make_act(), "32099L0001_3", nonfit_cfg(tmp_path / "on", on))
+    assert "report_nonfit" in on.calls[0]["tool_names"] and "call report_nonfit" in on.calls[0]["messages"][0]["content"]
+
+
 @pytest.mark.parametrize("k,expected", [(1, ["_1", "_3"]), (2, ["_1", "_3"])])
 def test_neighbour_chunks(tmp_path, k, expected):
     llm = FakeLLM([[("neighbour_chunks", {"k": k})]], default=submit(onto()))

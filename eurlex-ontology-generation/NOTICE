@@ -1,0 +1,6 @@
+eurlex-ontology-generation
+
+This product includes software adapted from NVIDIA auto-ontology
+(https://github.com/NVIDIA/auto-ontology, commit 4f370f9), Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES,
+licensed under the Apache License, Version 2.0. Adapted files carry an SPDX header naming their source file:
+src/eurlex_ontology_generation/postpass/ (verify_rules.py, actors.py, relations.py).

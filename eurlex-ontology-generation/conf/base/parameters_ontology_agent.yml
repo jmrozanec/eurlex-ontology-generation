@@ -29,6 +29,24 @@ ontology_agent:
   memory_dir: data/04_feature/agent_memory
   traces_dir: data/04_feature/agent_traces
 
+  # Non-fit tracking (T16): the report_nonfit tool logs provisions the rule schema
+  # cannot hold, one <CELEX>.jsonl per act (same format as nonfit.scan). It never
+  # changes what is submitted. false = the T9 A2 tool set. Off for scored runs
+  # (Jernej 2026-11-28): in P1 the agent sometimes reported a provision instead of
+  # extracting it (M3 60 -> 55); switch on only for unscored logging runs.
+  nonfit_tool: false
+  nonfit_dir: data/04_feature/nonfit_log
+
+  # Approved extension constructs (T16 P4). On by default since 2026-12-01 (Jernej: "in the next agent run,
+  # the constructs should be switched on"). Either a catalog snapshot (eo_catalog.json = resources/eo_catalog.json,
+  # the 12 cards approved 2026-12-01, version d3e9c274b853) or a dashboard folder (cards.json, cases.jsonl,
+  # decisions.jsonl). Approved cards add `eo_statements` and two rule fields to the schema and a guidance section
+  # to the system prompt; the catalog version goes into each candidate row (`eo_catalog`). null = the A2 schema.
+  # Refresh the snapshot after a review: python -m eurlex_ontology_generation.nonfit.catalog <dashboard folder>
+  eo_catalog_dir: eo_catalog.json
+  # Re-extract only these chunk ids of each batch (list); empty = every chunk of the batch.
+  only_chunks: []
+
   candidates_directory: data/04_feature/ontology_candidates
   revisions_directory: data/04_feature/ontology_revisions
   reviews_directory: data/04_feature/ontology_reviews

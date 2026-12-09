@@ -1,0 +1,338 @@
+{
+ "version": "d3e9c274b853",
+ "constructs": [
+  "validity",
+  "amendment",
+  "exception",
+  "scope",
+  "circumvention",
+  "constraint_logic",
+  "parties"
+ ],
+ "approved": [
+  {
+   "card_id": "C-exception-05",
+   "version": 1,
+   "content_hash": "a62d4cee76fb",
+   "name": "Exception without prejudice",
+   "definition": "A rule that grants a permission or duty but explicitly states that it applies without prejudice to another provision, meaning the other provision's effects are not limited or overridden by this rule.",
+   "cases_in": [
+    "c136b87245",
+    "5f3a544e06",
+    "c1c0ef2f71"
+   ],
+   "quotes": [
+    {
+     "case_id": "c136b87245",
+     "CELEX": "32015L0720",
+     "quote": "1b. Without prejudice to Article 15, Member States may take measures such as economic instruments and national reduction targets, as regards any kind of plastic carrier bags, regardless of their wall thickness."
+    },
+    {
+     "case_id": "5f3a544e06",
+     "CELEX": "32015L0720",
+     "quote": "Very lightweight plastic carrier bags may be excluded from national consumption objectives;"
+    },
+    {
+     "case_id": "c1c0ef2f71",
+     "CELEX": "32015L0720",
+     "quote": "Very lightweight plastic carrier bags may be excluded from those measures."
+    }
+   ]
+  },
+  {
+   "card_id": "C-other-02",
+   "version": 1,
+   "content_hash": "20963b2e2b11",
+   "name": "Scope of application",
+   "definition": "A statement that delimits the territorial, personal, material or temporal scope of application of a legal act or of a specific provision, without itself granting rights or imposing obligations.",
+   "cases_in": [
+    "75e6df9dd5",
+    "fd4de8f57b"
+   ],
+   "quotes": [
+    {
+     "case_id": "75e6df9dd5",
+     "CELEX": "32014R0833",
+     "quote": "the Union who is a national of a Member State; (d) to any legal person, entity or body, inside or outside the territory of the Union, which is incorporated or constituted under the law of a Member State; (e) to any legal person, entity or body in respect of any business done in whole or in part within the Union."
+    },
+    {
+     "case_id": "fd4de8f57b",
+     "CELEX": "32018D0559",
+     "quote": "However, the responsibilities defined in this Decision shall not apply to CISs handling EU classified information."
+    }
+   ]
+  },
+  {
+   "card_id": "C-other-06",
+   "version": 1,
+   "content_hash": "eed1f3116e37",
+   "name": "Prohibition of circumvention of other rules",
+   "definition": "A prohibition that forbids participating in activities whose object or effect is to circumvent other specified prohibitions, including by acting as a substitute for the entities subject to those prohibitions. The target of the prohibition is the set of rules being circumvented, not a tangible asset or party.",
+   "cases_in": [
+    "9a7c0f0e1a"
+   ],
+   "quotes": [
+    {
+     "case_id": "9a7c0f0e1a",
+     "CELEX": "32014R0833",
+     "quote": "It shall be prohibited to participate, knowingly and intentionally, in activities the object or effect of which is to circumvent the prohibitions referred to in Articles 2, 4 and 5, including by acting as a substitute for the entities referred to in Article 5."
+    }
+   ]
+  },
+  {
+   "card_id": "C-other-08",
+   "version": 1,
+   "content_hash": "1ff022a4ef86",
+   "name": "Joint duty of multiple parties",
+   "definition": "A duty whose assignee is a collection of parties that must jointly perform the action, where the collection is not a single legal person but a set of named parties (e.g., 'The Member States and the Commission'). The duty is owed by the collection as a whole, not by each member individually.",
+   "cases_in": [
+    "39e0cc50c2"
+   ],
+   "quotes": [
+    {
+     "case_id": "39e0cc50c2",
+     "CELEX": "32014R0833",
+     "quote": "The Member States and the Commission shall inform each other of the measures taken under this Regulation and share any other relevant information at their disposal in connection with this Regulation"
+    }
+   ]
+  },
+  {
+   "card_id": "C-validity-01",
+   "version": 1,
+   "content_hash": "3a8e36129c62",
+   "name": "Entry into force validity statement",
+   "definition": "A statement that an act enters into force on a date determined by a date expression, typically relative to its publication in the Official Journal. It records the act's entry-into-force date as validity metadata, not as a permission, prohibition or duty.",
+   "cases_in": [
+    "a3ac9fba53",
+    "76bf01d7d5",
+    "09e40f6980",
+    "4226fc4f73",
+    "62f4b6ccd1",
+    "1d53b859eb",
+    "04aff21e86",
+    "547db8606b",
+    "78f2cf360d",
+    "7b8a477cfa",
+    "2ade647f79",
+    "5a9724ac3e"
+   ],
+   "quotes": [
+    {
+     "case_id": "a3ac9fba53",
+     "CELEX": "32014R0833",
+     "quote": "Article 14 This Regulation shall enter into force on the day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "76bf01d7d5",
+     "CELEX": "32014R0833",
+     "quote": "This Regulation shall enter into force on the day following that of its publication in the Official Journal of the European Union. This Regulation shall be binding in its entirety and directly applicable in all Member States."
+    },
+    {
+     "case_id": "09e40f6980",
+     "CELEX": "32015L0720",
+     "quote": "Article 3 This Directive shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "4226fc4f73",
+     "CELEX": "32015R1474",
+     "quote": "Article 2 This Regulation shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "62f4b6ccd1",
+     "CELEX": "32017R0582",
+     "quote": "Article 6 Entry into force and application This Regulation shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "1d53b859eb",
+     "CELEX": "32017R0582",
+     "quote": "This Regulation shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union. This Regulation shall apply from the date referred to in the second paragraph of Article 55 of Regulation (EU) No 600/2014."
+    },
+    {
+     "case_id": "04aff21e86",
+     "CELEX": "32017R1005",
+     "quote": "Article 7 Entry into force and application This Regulation shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "547db8606b",
+     "CELEX": "32017R1005",
+     "quote": "This Regulation shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union. It shall apply from 3 January 2018."
+    },
+    {
+     "case_id": "78f2cf360d",
+     "CELEX": "32018D0559",
+     "quote": "Article 11 Entry into force This Decision shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "7b8a477cfa",
+     "CELEX": "32018R1300",
+     "quote": "Article 3 Entry into force and application This Regulation shall enter into force on the third day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "2ade647f79",
+     "CELEX": "32018R1300",
+     "quote": "This Regulation shall enter into force on the third day following that of its publication in the Official Journal of the European Union. It shall apply from 1 October 2018."
+    },
+    {
+     "case_id": "5a9724ac3e",
+     "CELEX": "32019L0983",
+     "quote": "Article 3 This Directive shall enter into force on the twentieth day following that of its publication in the Official Journal of the European Union."
+    }
+   ]
+  },
+  {
+   "card_id": "C-validity-03",
+   "version": 1,
+   "content_hash": "7eae7084d108",
+   "name": "Validity statement for an act",
+   "definition": "A statement that an act enters into force, starts to apply, or ceases to apply on a given date or according to a given wording. It is metadata about the act's temporal validity, not a normative rule over a party and asset.",
+   "cases_in": [
+    "2da0cfd079",
+    "9072ab210b"
+   ],
+   "quotes": [
+    {
+     "case_id": "2da0cfd079",
+     "CELEX": "32015D1901",
+     "quote": "Article 6 Applicability This Decision shall apply from 1 December 2015."
+    },
+    {
+     "case_id": "9072ab210b",
+     "CELEX": "32017D0204",
+     "quote": "Article 6 Date of expiry This Decision shall expire on 30 June 2018."
+    }
+   ]
+  },
+  {
+   "card_id": "C-validity-11",
+   "version": 1,
+   "content_hash": "48707c0de3a2",
+   "name": "Validity end date for a rule",
+   "definition": "A statement that a rule or provision ceases to apply on a specific date, expressed as a validity statement with an end-of-validity date.",
+   "cases_in": [
+    "e25181e5a0",
+    "cbc0dcf768"
+   ],
+   "quotes": [
+    {
+     "case_id": "e25181e5a0",
+     "CELEX": "32019L0983",
+     "quote": "Name of agent EC No (1) CAS No (2) Limit values Notation Transitional measures 8 hours (3) Short-term (4) mg/m3 (5) ppm (6) f/ml (7) mg/m3 (5) ppm (6) f/ml (7) Cadmium and its inorganic compounds \u0094 \u0094 0,001 (11) \u0094 \u0094 \u0094 \u0094 \u0094 Limit value 0,004 mg/m3 (12) until 11 July 2027 Beryllium and inorganic beryllium compounds \u0094 \u0094 0,0002 (11) \u0094 \u0094 \u0094 \u0094 \u0094 dermal and respiratory sensitisation (13) Limit value 0,0006 mg/m3 until 11 July 2026 Arsenic"
+    },
+    {
+     "case_id": "cbc0dcf768",
+     "CELEX": "32019L0983",
+     "quote": "No later than 11 July 2022, the Commission shall assess the option of amending this Directive to add provisions on a combination of an airborne occupational exposure limit and a biological limit value for cadmium and its inorganic compounds."
+    }
+   ]
+  },
+  {
+   "card_id": "S-amendment",
+   "version": 1,
+   "content_hash": "cf0793951030",
+   "name": "Amending instruction",
+   "definition": "One amending instruction: the amending act changes one location of the amended act by one operation.",
+   "cases_in": [
+    "32018R1300-001",
+    "32018R1300-002",
+    "32018R1300-003"
+   ],
+   "quotes": [
+    {
+     "case_id": "32018R1300-001",
+     "CELEX": "32018R1300",
+     "quote": "in Article 5, point (h) is replaced by the following:"
+    },
+    {
+     "case_id": "32018R1300-002",
+     "CELEX": "32018R1300",
+     "quote": "in Article 19(1), point (g) is replaced by the following:"
+    },
+    {
+     "case_id": "32018R1300-003",
+     "CELEX": "32018R1300",
+     "quote": "in Annex I, point I.H is replaced by the text in the Annex to this Regulation."
+    }
+   ]
+  },
+  {
+   "card_id": "S-derogation",
+   "version": 1,
+   "content_hash": "a4a753baf5da",
+   "name": "Rule derogates from another act",
+   "definition": "The rule derogates from a provision of another act, identified by its CELEX or ELI IRI; eo:derogatedProvision names the provision.",
+   "cases_in": [
+    "32018R1300-005"
+   ],
+   "quotes": [
+    {
+     "case_id": "32018R1300-005",
+     "CELEX": "32018R1300",
+     "quote": "By way of derogation from Article 14(1)(b) of Regulation (EC) No 2535/2001, for the quotas bearing order numbers 09.4228 and 09.4229 set out in point I.H of Annex I to that Regulation, an additional allocation period is open in 2018"
+    }
+   ]
+  },
+  {
+   "card_id": "S-exception-override",
+   "version": 1,
+   "content_hash": "b0f763a53cc7",
+   "name": "Exception overrides a rule",
+   "definition": "The subject rule takes precedence over the object rule when both apply. The subject applies only within the scope of the rule it overrides: its constraints add to those of the overridden rule. Subject = LegalRuleML @over, object = @under.",
+   "cases_in": [
+    "32014R0833-003"
+   ],
+   "quotes": [
+    {
+     "case_id": "32014R0833-003",
+     "CELEX": "32014R0833",
+     "quote": "The competent authorities may, however, grant an authorisation where the export concerns the execution of an obligation arising from a contract or an agreement concluded before 1 August 2014."
+    }
+   ]
+  },
+  {
+   "card_id": "S-logical-constraint",
+   "version": 1,
+   "content_hash": "5acdd35ec274",
+   "name": "Combined conditions (ODRL logical constraint)",
+   "definition": "Several conditions on one rule combined with odrl:and / odrl:or / odrl:xone / odrl:andSequence (ODRL 2.2 logical constraint).",
+   "cases_in": [
+    "32014R0833-001"
+   ],
+   "quotes": [
+    {
+     "case_id": "32014R0833-001",
+     "CELEX": "32014R0833",
+     "quote": "It shall be prohibited to sell, supply, transfer or export, directly or indirectly, dual-use goods and technology, whether or not originating in the Union, to any natural or legal person, entity or body in Russia or for use in Russia, if those items are or may be intended, in their entirety or in part, for military use or for a military end-user."
+    }
+   ]
+  },
+  {
+   "card_id": "S-validity",
+   "version": 1,
+   "content_hash": "53831c87bf97",
+   "name": "Validity statement (entry into force, application, end)",
+   "definition": "A statement of when an act (or a rule) enters into force, starts to apply or ceases to apply, with the date when the text states one, else the wording.",
+   "cases_in": [
+    "32014R0833-042",
+    "32018R1300-015",
+    "32018R1300-016"
+   ],
+   "quotes": [
+    {
+     "case_id": "32014R0833-042",
+     "CELEX": "32014R0833",
+     "quote": "This Regulation shall enter into force on the day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "32018R1300-015",
+     "CELEX": "32018R1300",
+     "quote": "This Regulation shall enter into force on the third day following that of its publication in the Official Journal of the European Union."
+    },
+    {
+     "case_id": "32018R1300-016",
+     "CELEX": "32018R1300",
+     "quote": "It shall apply from 1 October 2018."
+    }
+   ]
+  }
+ ]
+}

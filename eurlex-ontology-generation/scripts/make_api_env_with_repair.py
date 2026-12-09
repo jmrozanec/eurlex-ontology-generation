@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -31,12 +30,12 @@ HERE = Path(__file__).parent
 API_ENV_SCRIPT = HERE / "make_api_env.py"
 
 
-def api_backends() -> dict:
-    """The API backend profiles of make_api_env.py (its BACKENDS text), read, not copied."""
-    spec = importlib.util.spec_from_file_location("make_api_env", API_ENV_SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return yaml.safe_load(module.BACKENDS)
+def api_backends(globals_path: Path) -> dict:
+    """The backend profiles make_api_env.py just wrote to the env's globals.yml, read, not copied.
+
+    Read from the generated file rather than from make_api_env.py's BACKENDS text: that text is a
+    template (filled per model, e.g. Claude's thinking line), so it is not YAML by itself."""
+    return yaml.safe_load(globals_path.read_text(encoding="utf-8"))["llm_backends"]
 
 
 def repair_globals(base_globals: dict, backend: dict, model: str) -> dict:
@@ -63,8 +62,8 @@ def main(argv: list[str] | None = None) -> None:
     subprocess.run([sys.executable, str(API_ENV_SCRIPT), *passed], check=True)
 
     base = yaml.safe_load(Path("conf/base/globals.yml").read_text(encoding="utf-8"))
-    block = repair_globals(base, api_backends()[args.backend], args.repair_model or args.model)
     globals_path = Path("conf") / args.env / "globals.yml"
+    block = repair_globals(base, api_backends(globals_path)[args.backend], args.repair_model or args.model)
     with globals_path.open("a", encoding="utf-8") as f:
         f.write(f"\n# Added by make_api_env_with_repair.py: repair check on {args.backend} / "
                 f"{block['repair']['llm']['model']} (base: local Ollama).\n")

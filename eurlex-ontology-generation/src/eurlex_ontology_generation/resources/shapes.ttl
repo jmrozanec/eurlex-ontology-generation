@@ -167,9 +167,21 @@ eosh:RuleShape
   sh:property [
     sh:path odrl:action ; sh:minCount 1 ; sh:maxCount 1 ; sh:class odrl:Action ;
     sh:message "A rule needs exactly one odrl:action that is an odrl:Action." ] ;
-  sh:property [
-    sh:path odrl:assignee ; sh:minCount 1 ;
-    sh:message "A rule needs an odrl:assignee (the party holding the permission, prohibition or duty)." ] ;
+  # A missing assignee is a violation, except for a gold rule whose gold row says the text names no bearer
+  # ("unspecified" or empty): that is a true statement about the act and is reported as a warning in
+  # eosh:RuleQualityShape (Jernej, 2026-11-28). Pipeline and agent output never carry eo:source "gold".
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "A rule needs an odrl:assignee (the party holding the permission, prohibition or duty)." ;
+    sh:prefixes eosh: ;
+    sh:select """
+      SELECT $this WHERE {
+        FILTER NOT EXISTS { $this odrl:assignee ?p }
+        FILTER NOT EXISTS {
+          $this eo:source "gold" .
+          FILTER NOT EXISTS { $this eo:assigneeText ?t . FILTER (LCASE(STR(?t)) != "unspecified") }
+        }
+      }""" ] ;
   sh:property [
     sh:path odrl:target ; sh:maxCount 1 ;
     sh:message "A rule has at most one odrl:target." ] ;
@@ -189,6 +201,16 @@ eosh:RuleQualityShape
   a sh:NodeShape ;
   sh:targetClass odrl:Permission , odrl:Prohibition , odrl:Duty ;
   sh:severity sh:Warning ;
+  sh:sparql [
+    a sh:SPARQLConstraint ;
+    sh:message "Gold rule without odrl:assignee: the act names no bearer (gold assignee 'unspecified')." ;
+    sh:prefixes eosh: ;
+    sh:select """
+      SELECT $this WHERE {
+        $this eo:source "gold" .
+        FILTER NOT EXISTS { $this odrl:assignee ?p }
+        FILTER NOT EXISTS { $this eo:assigneeText ?t . FILTER (LCASE(STR(?t)) != "unspecified") }
+      }""" ] ;
   sh:sparql [
     a sh:SPARQLConstraint ;
     sh:message "odrl:assignee is not typed Party." ;

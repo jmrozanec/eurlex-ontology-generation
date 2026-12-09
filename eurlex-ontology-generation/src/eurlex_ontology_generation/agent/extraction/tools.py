@@ -17,6 +17,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from ...nonfit.log import NonFitLog
+from ...nonfit.record import CATEGORIES, NonFitRecord, article_at, is_anchored, norm, sentence_containing
 from ...pipelines.ontology_review.ontology_checks import run_deterministic_checks
 from ...utils.entity_linking import Gazetteer
 from ...utils.llm_client import inline_refs
@@ -32,6 +34,12 @@ HEADING = re.compile(r"^\s*(Article\s+\d+[a-z]?|ANNEX\s*[IVXLC]*|CHAPTER\s+[IVXL
                      re.IGNORECASE | re.MULTILINE)
 DEFINITION = re.compile(r"[‘'\"“]([^’'\"”]{2,80})[’'\"”]\s+(?:means|shall mean|refers to)\b[^;\n]{0,400}",
                         re.IGNORECASE)
+# report_nonfit: a suggested term is an existing ODRL / LegalRuleML / CDM / eo: term
+# (prefixed name; existence is checked later, in the proposal step) or "new".
+TERM = re.compile(r"^(?:odrl|lrml|ruleml|cdm|eo):[A-Za-z][\w.-]{0,80}$")
+MIN_QUOTE_WORDS = 4                      # shorter quotes cannot be matched to a provision
+MAX_NONFIT_PER_CHUNK = 12
+MAX_WHY_CHARS = 300
 
 
 @dataclass
@@ -67,6 +75,10 @@ class EpisodeState:
     final_status: str = ""                # accepted | accepted_with_warnings
     skills_loaded: list[str] = field(default_factory=list)
     warned_once: bool = False
+    nonfit: NonFitLog | None = None       # report_nonfit writes here; never read by submit/check
+    run_name: str = ""
+    nonfit_reports: int = 0               # report_nonfit calls that were recorded
+    nonfit_refused: list[str] = field(default_factory=list)   # reason per refused call
 
 
 def _clip(text: str, n: int = MAX_TOOL_CHARS) -> str:
@@ -160,6 +172,46 @@ def load_skill(st: EpisodeState, name: str) -> str:
     return body
 
 
+# ------------------------------------------------------------- non-fit
+def report_nonfit(st: EpisodeState, category: str, quote: str, why: str, suggested_term: str = "") -> str:
+    """Log a provision of the current chunk that the rule schema cannot express.
+    Side channel only: it never touches what submit_ontology checks or accepts."""
+    def refuse(reason: str, msg: str) -> str:
+        st.nonfit_refused.append(reason)
+        return f"error: {msg} Nothing was recorded."
+    category = str(category or "").strip().lower()
+    quote, why = str(quote or "").strip(), " ".join(str(why or "").split())
+    if category not in CATEGORIES:
+        return refuse("category", f"category must be one of {list(CATEGORIES)}.")
+    if not why:
+        return refuse("why", "give in `why` one sentence on what does not fit the schema.")
+    if len(norm(quote).split()) < MIN_QUOTE_WORDS:
+        return refuse("short_quote", f"quote must be at least {MIN_QUOTE_WORDS} words copied from the current chunk.")
+    if not is_anchored(quote, st.chunk["chunk_text"]):
+        return refuse("not_anchored", "quote is not verbatim from the current chunk. Copy the words exactly "
+                      "(provisions in other chunks are reported when you work on those chunks).")
+    own = st.nonfit.own(st.chunk["chunk_id"]) if st.nonfit is not None else []
+    if len(own) >= MAX_NONFIT_PER_CHUNK:
+        return refuse("cap", f"at most {MAX_NONFIT_PER_CHUNK} reports per chunk.")
+    term, note = str(suggested_term or "").strip(), ""
+    if term and term.lower() != "new" and not TERM.match(term):
+        note, term = (" suggested_term ignored: use an existing prefixed term (odrl:..., lrml:..., cdm:..., eo:...) "
+                      "or \"new\"."), ""
+    term = "new" if term.lower() == "new" else term
+    text = st.chunk["chunk_text"]
+    pos = text.lower().find(quote.lower()[:30])          # raw offset of the quote, for the article heading
+    if pos < 0:
+        _, pos = sentence_containing(text, quote)
+    rec = NonFitRecord(run=st.run_name, CELEX=st.act.celex, chunk_id=st.chunk["chunk_id"], category=category,
+                       detector="report_nonfit", quote=quote, anchored=True,
+                       article=article_at(text, pos), why=why[:MAX_WHY_CHARS],
+                       suggested_term=term)
+    replaced = st.nonfit.add(rec) if st.nonfit is not None else False
+    st.nonfit_reports += 1
+    return ("updated the earlier report of this quote." if replaced else "recorded.") + note + \
+        " This does not change the ontology: still extract what the schema can express and submit it."
+
+
 # ---------------------------------------------------------- check / submit
 def _harness_findings(onto: dict, chunk_text: str) -> list[dict]:
     """Checks the review step does not do: is each rule anchored in THIS chunk?"""
@@ -174,6 +226,13 @@ def _harness_findings(onto: dict, chunk_text: str) -> list[dict]:
                                  "message": f"rights_model.{kind}[{i}] ({r.get('action_label')}): none of its words "
                                             "appear in the current chunk. Keep only rules stated in this chunk; "
                                             "rules from neighbouring chunks belong to those chunks."})
+    for i, s in enumerate(onto.get("eo_statements") or []):      # T16 P4 extension statements
+        q = str(s.get("quote", ""))
+        if len(norm(q).split()) < 6 or not is_anchored(q, chunk_text):
+            findings.append({"code": "eo_statement_quote", "severity": "warning",
+                             "message": f"eo_statements[{i}] ({s.get('construct')}): quote is not at least 6 words "
+                                        "copied exactly from the current chunk. Copy the provision's words verbatim, "
+                                        "or drop the statement if the provision is not in this chunk."})
     return findings
 
 
@@ -236,7 +295,21 @@ def _fn(name: str, description: str, properties: dict | None = None, required: l
                        "additionalProperties": False}}}
 
 
-def tool_specs(schema_model: Any) -> list[dict]:
+REPORT_NONFIT_SPEC = _fn(
+    "report_nonfit",
+    "Record a provision of the current chunk that the rule schema cannot express properly: an exception or "
+    "derogation from another rule, a condition nested inside another condition, a sanction or penalty, an "
+    "amendment of another act, or a date or period of validity / application. It does not change the "
+    "ontology you submit. Several calls may go in one turn, together with other tools.",
+    {"category": {"type": "string", "enum": list(CATEGORIES)},
+     "quote": {"type": "string", "description": "the provision's words, copied verbatim from the current chunk"},
+     "why": {"type": "string", "description": "one sentence: what the schema cannot express"},
+     "suggested_term": {"type": "string", "description": "optional: an existing term that would express it "
+                        "(e.g. odrl:..., lrml:..., cdm:..., eo:...) or \"new\""}},
+    ["category", "quote", "why"])
+
+
+def tool_specs(schema_model: Any, nonfit_tool: bool = True) -> list[dict]:
     onto_schema = inline_refs(schema_model.model_json_schema())
     onto_schema.pop("title", None)
     return [
@@ -266,19 +339,19 @@ def tool_specs(schema_model: Any) -> list[dict]:
         _fn("submit_ontology", "Submit the final ontology for the current chunk. This is the only way to finish. "
             "Returns ACCEPTED, or the problems to fix.",
             {"ontology": onto_schema}, ["ontology"]),
-    ]
+    ] + ([REPORT_NONFIT_SPEC] if nonfit_tool else [])
 
 
 HANDLERS = {
     "act_outline": act_outline, "read_chunk": read_chunk, "neighbour_chunks": neighbour_chunks,
     "search_act": search_act, "find_definitions": find_definitions, "gazetteer_lookup": gazetteer_lookup,
     "memory_read": memory_read, "memory_write": memory_write, "load_skill": load_skill,
-    "check_ontology": check_ontology, "submit_ontology": submit_ontology,
+    "check_ontology": check_ontology, "submit_ontology": submit_ontology, "report_nonfit": report_nonfit,
 }
 
 
-def call_tool(st: EpisodeState, name: str, args: dict | None) -> str:
-    fn = HANDLERS.get(name)
+def call_tool(st: EpisodeState, name: str, args: dict | None, enabled: set[str] | None = None) -> str:
+    fn = HANDLERS.get(name) if enabled is None or name in enabled else None
     if fn is None:
         return f"error: unknown tool {name!r}"
     try:

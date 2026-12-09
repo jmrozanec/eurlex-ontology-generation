@@ -1,0 +1,122 @@
+@prefix rdf:    <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl:    <http://www.w3.org/2002/07/owl#> .
+@prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
+@prefix skos:   <http://www.w3.org/2004/02/skos/core#> .
+@prefix odrl:   <http://www.w3.org/ns/odrl/2/> .
+@prefix lrmlmm: <http://docs.oasis-open.org/legalruleml/ns/v1.0/metamodel#> .
+@prefix cdm:    <http://publications.europa.eu/ontology/cdm#> .
+@prefix fd335:  <http://publications.europa.eu/resource/authority/fd_335/> .
+@prefix fd375:  <http://publications.europa.eu/resource/authority/fd_375/> .
+@prefix eo:     <https://w3id.org/eurlex-odrl/ontology#> .
+
+# eo: extension, layer L0 of the T17 ontology build.
+#
+# Terms approved by Jernej on 2026-11-28 (Claude/DECISIONS.md, T17 plan point 1):
+#   exceptions  (T5, LegalRuleML)  eo:overrides, eo:strength, eo:derogatesFrom, conflict value eo:priority
+#   validity    (T6, CDM)          eo:ValidityStatement (entry into force, application, end of validity)
+#   amendments  (T6, CDM)          eo:Amendment (amending act, amended act, location, operation, rules it inserts)
+# New gap terms after this list are approved card by card in the T16 dashboard (T16 owns term approval).
+#
+# Provenance annotations (eo:source, eo:goldId, eo:quote, eo:article, eo:assigneeText) are bookkeeping,
+# not legal constructs; they sit next to the exporter's eo:status, eo:actionLabel, eo:actionObject.
+#
+# The terms are added to the same eo: namespace as the exporter's TBox (utils/rdf_export.build_tbox);
+# the builder loads this file after build_tbox and rewrites the namespace when another base IRI is used.
+
+# ============================================================ exceptions (T5)
+# LegalRuleML: lrmlmm:Override with @over (the winning rule) and @under (the rule it defeats).
+eo:overrides a owl:ObjectProperty , owl:AsymmetricProperty , owl:IrreflexiveProperty ;
+  rdfs:label "overrides"@en ;
+  rdfs:domain odrl:Rule ; rdfs:range odrl:Rule ;
+  skos:definition "The subject rule takes precedence over the object rule when both apply. The subject applies only within the scope of the rule it overrides: its constraints add to those of the overridden rule. Subject = LegalRuleML @over, object = @under."@en ;
+  rdfs:seeAlso lrmlmm:Override , lrmlmm:over , lrmlmm:under .
+
+eo:Strength a owl:Class ; rdfs:label "rule strength"@en ; rdfs:seeAlso lrmlmm:Strength .
+eo:strength a owl:ObjectProperty , owl:FunctionalProperty ;
+  rdfs:label "strength"@en ;
+  rdfs:domain odrl:Rule ; rdfs:range eo:Strength ;
+  skos:definition "Strength of the rule. Absent = defeasible, the normal case for statutory rules."@en ;
+  rdfs:seeAlso lrmlmm:hasStrength .
+eo:defeasible a owl:NamedIndividual , eo:Strength ; rdfs:label "defeasible"@en ; rdfs:seeAlso lrmlmm:DefeasibleStrength .
+eo:strict     a owl:NamedIndividual , eo:Strength ; rdfs:label "strict"@en ;     rdfs:seeAlso lrmlmm:StrictStrength .
+eo:defeater   a owl:NamedIndividual , eo:Strength ; rdfs:label "defeater"@en ;
+  skos:definition "The rule only blocks the rule it overrides ('X shall not apply where ...', 'unless ...'); it grants nothing of its own."@en ;
+  rdfs:seeAlso lrmlmm:Defeater .
+[] a owl:AllDifferent ; owl:distinctMembers ( eo:defeasible eo:strict eo:defeater ) .
+
+eo:derogatesFrom a owl:ObjectProperty ;
+  rdfs:label "derogates from"@en ;
+  rdfs:domain odrl:Rule ;
+  skos:definition "The rule derogates from a provision of another act, identified by its CELEX or ELI IRI; eo:derogatedProvision names the provision."@en ;
+  rdfs:seeAlso cdm:resource_legal_derogates_resource_legal .
+eo:derogatedProvision a owl:AnnotationProperty ; rdfs:label "derogated provision"@en .
+
+# The three ODRL rule classes share no members (our axiom; ODRL 2.2 model section 3.3 asks profiles to keep rule kinds disjoint).
+[] a owl:AllDisjointClasses ; owl:members ( odrl:Permission odrl:Prohibition odrl:Duty ) .
+odrl:Permission rdfs:subClassOf odrl:Rule .
+odrl:Prohibition rdfs:subClassOf odrl:Rule .
+odrl:Duty rdfs:subClassOf odrl:Rule .
+
+# Policy-level conflict strategy (ODRL 2.2 model section 2.10: a profile may add conflict values).
+eo:priority a odrl:ConflictTerm , skos:Concept , owl:NamedIndividual ;
+  rdfs:label "resolve by eo:overrides"@en ;
+  skos:definition "A conflict between two rules linked by eo:overrides is resolved in favour of the overriding rule; any other conflict voids the policy, as odrl:invalid does."@en .
+
+# ============================================================ validity (T6)
+# Cellar records act-level dates as values of cdm:resource_legal_date_entry-into-force, told apart by
+# type_of_date (fd_335: EV entry into force, MA application, PE takes effect) and cdm:resource_legal_date_end-of-validity.
+eo:ValidityStatement a owl:Class ;
+  rdfs:label "validity statement"@en ;
+  skos:definition "A statement of when an act (or a rule) enters into force, starts to apply or ceases to apply, with the date when the text states one, else the wording."@en .
+eo:ValidityKind a owl:Class ; rdfs:label "kind of validity date"@en .
+eo:entryIntoForce a owl:NamedIndividual , eo:ValidityKind ; rdfs:label "entry into force"@en ; skos:closeMatch fd335:EV .
+eo:application    a owl:NamedIndividual , eo:ValidityKind ; rdfs:label "date of application"@en ; skos:closeMatch fd335:MA .
+eo:endOfValidity  a owl:NamedIndividual , eo:ValidityKind ; rdfs:label "end of validity"@en ;
+  rdfs:seeAlso <http://publications.europa.eu/ontology/cdm#resource_legal_date_end-of-validity> .
+[] a owl:AllDifferent ; owl:distinctMembers ( eo:entryIntoForce eo:application eo:endOfValidity ) .
+
+eo:validityKind a owl:ObjectProperty , owl:FunctionalProperty ;
+  rdfs:label "validity kind"@en ; rdfs:domain eo:ValidityStatement ; rdfs:range eo:ValidityKind .
+eo:validityOf a owl:ObjectProperty ;
+  rdfs:label "validity of"@en ; rdfs:domain eo:ValidityStatement ;
+  skos:definition "The act (its CELEX IRI) or the rule the statement is about."@en .
+# An annotation property, not a datatype property: xsd:date is not in the OWL 2 datatype map, so HermiT refuses
+# xsd:date both as a range and as a data-property value. (The exporter's odrl:rightOperand dates pass for the same
+# reason: OWL tools read the undeclared property as an annotation.) The shapes check datatype and count instead.
+eo:onDate a owl:AnnotationProperty ;
+  rdfs:label "on date"@en ;
+  skos:definition "Calendar date (xsd:date) of the validity statement or of the amendment's start, when the text states one."@en .
+eo:dateExpression a owl:DatatypeProperty ;
+  rdfs:label "date expression"@en ; rdfs:range xsd:string ;
+  skos:definition "The wording that fixes the date ('on the third day following that of its publication')."@en .
+
+# ============================================================ amendments (T6)
+# Cellar: cdm:resource_legal_amends_resource_legal between whole acts, with one owl:Axiom per modified location
+# (annotation reference_to_modified_location) and the operation as role2 (fd_375: J addition, R replacement, A repeal,
+# DEL deletion, M amendment, D derogation). Cellar has no sub-act IRIs and not the inserted text.
+eo:Amendment a owl:Class ;
+  rdfs:label "amendment"@en ;
+  skos:definition "One amending instruction: the amending act changes one location of the amended act by one operation."@en ;
+  rdfs:seeAlso cdm:resource_legal_amends_resource_legal .
+eo:amendingAct a owl:ObjectProperty , owl:FunctionalProperty ; rdfs:label "amending act"@en ; rdfs:domain eo:Amendment .
+eo:amendedAct a owl:ObjectProperty , owl:FunctionalProperty ; rdfs:label "amended act"@en ; rdfs:domain eo:Amendment .
+eo:amendedLocation a owl:DatatypeProperty ;
+  rdfs:label "amended location"@en ; rdfs:domain eo:Amendment ; rdfs:range xsd:string ;
+  skos:definition "The amended article, paragraph, point or annex, as written in the amending act ('Art. 19(1)(g)')."@en .
+eo:amendmentOperation a owl:ObjectProperty , owl:FunctionalProperty ;
+  rdfs:label "amendment operation"@en ; rdfs:domain eo:Amendment ;
+  skos:definition "Concept of the EU authority table fd_375 (J addition, R replacement, A repeal, DEL deletion, M amendment)."@en .
+eo:introducesRule a owl:ObjectProperty ;
+  rdfs:label "introduces rule"@en ; rdfs:domain eo:Amendment ; rdfs:range odrl:Rule ;
+  skos:definition "A rule whose text this amending instruction inserts into the amended act."@en .
+
+# ============================================================ provenance annotations
+eo:source a owl:AnnotationProperty ; rdfs:label "source layer"@en ;
+  skos:definition "Layer the statement came from: gold, cellar, gazetteer, pipeline, agent."@en .
+eo:goldId a owl:AnnotationProperty ; rdfs:label "gold row id"@en .
+eo:quote a owl:AnnotationProperty ; rdfs:label "quote"@en ;
+  skos:definition "Verbatim text of the act the statement rests on."@en .
+eo:article a owl:AnnotationProperty ; rdfs:label "article"@en ;
+  skos:definition "Provision of the source act, as written in the gold row ('Art. 2(2) second subparagraph')."@en .
+eo:assigneeText a owl:AnnotationProperty ; rdfs:label "assignee wording"@en .

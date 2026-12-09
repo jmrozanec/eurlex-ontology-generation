@@ -183,6 +183,7 @@ def claim_next_batch(
     start_batch: int | None,
     end_batch: int | None,
     statuses: tuple[str, ...] = ("pending", "failed"),
+    batch_ids: set[int] | None = None,
 ):
 
     with manifest_lock:
@@ -193,6 +194,8 @@ def claim_next_batch(
             manifest["status"].isin(list(statuses))
             & ~manifest["batch_id"].isin(state["attempted"])
         )
+        if batch_ids is not None:
+            mask &= manifest["batch_id"].isin(batch_ids)
         if start_batch is not None:
             mask &= manifest["batch_id"] >= start_batch
         if end_batch is not None:
@@ -588,6 +591,13 @@ def parse_arguments() -> argparse.Namespace:
         help="Only process batches with batch_id >= this value.",
     )
     parser.add_argument(
+        "--batch-ids",
+        type=str,
+        default=None,
+        help="Only process these batch ids (comma-separated), e.g. all batches of a sample's "
+             "acts in one call with --parallel (Claude batch mode, run_sample.sh).",
+    )
+    parser.add_argument(
         "--review-rounds",
         type=int,
         default=2,
@@ -632,6 +642,9 @@ def main() -> None:
     if args.mode == "agent" and args.from_round:
         raise ValueError("--from-round does not apply to --mode agent (it has no review rounds).")
 
+    batch_ids = ({int(b) for b in args.batch_ids.split(",") if b.strip()}
+                 if args.batch_ids else None)
+
     manifest = load_manifest()
     manifest = recover_interrupted_batches(manifest)
 
@@ -647,6 +660,7 @@ def main() -> None:
             claimed = claim_next_batch(
                 manifest, state, args.start_batch, args.end_batch,
                 ("pending", "failed", "completed") if args.from_round else ("pending", "failed"),
+                batch_ids,
             )
             if claimed is None:
                 return

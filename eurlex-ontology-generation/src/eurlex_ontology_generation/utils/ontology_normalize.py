@@ -288,9 +288,16 @@ def normalize_chunk_ontology(onto: dict, vocab: Vocabulary | None = None,
             for extra in PROVENANCE_FIELDS:
                 if rule.get(extra):
                     new_rule[extra] = rule[extra]
+            # T16 P4 extension fields: kept only when they say something (absent in the A2 schema)
+            if rule.get("constraint_logic") in ("or", "xone") and len(constraints) >= 2:
+                new_rule["constraint_logic"] = rule["constraint_logic"]
+            if isinstance(rule.get("parties"), list) and len(rule["parties"]) >= 2:
+                new_rule["parties"] = [str(p) for p in rule["parties"] if str(p).strip()]
             rules.append(new_rule)
         rights_model[kind] = rules
     out["rights_model"] = rights_model
+    if _dicts(onto.get("eo_statements")):          # T16 P4: approved extension statements, passed through
+        out["eo_statements"] = _dicts(onto.get("eo_statements"))
 
     # ---- relationships
     relationships, seen = [], set()
