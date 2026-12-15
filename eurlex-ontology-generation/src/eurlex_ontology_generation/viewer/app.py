@@ -85,14 +85,18 @@ def run_options(default: str) -> list[str]:
 
 
 # ------------------------------------------------------------------ small helpers
-def goto(page: str, entity: str | None = None, rule: str | None = None):
-    """Button callback: open a page with an entity or a rule selected."""
+def goto(page: str, entity: str | None = None, rule: str | None = None, chunk: str | None = None,
+         act: str | None = None):
+    """Button callback: open a page with an entity, a rule or a chunk (of an act) selected."""
     def cb() -> None:
         st.session_state.page = page
         if entity:
             st.session_state.sel_entity = st.session_state.entity_box = entity
         if rule:
             st.session_state.sel_rule = st.session_state.rule_box = rule
+        if chunk:
+            st.session_state.sel_act = st.session_state.act_box = act or chunk.rpartition("_")[0]
+            st.session_state.sel_chunk = st.session_state.chunk_box = chunk
     return cb
 
 
@@ -119,12 +123,17 @@ def confirmation_block(view: OntologyView, element: dict, *, entity: str | None 
         st.warning(n, icon="⏳")
 
 
-def sources_block(view: OntologyView, element: dict) -> None:
-    """Every quoted source of an element: act, article / recital, offsets, the sentence."""
+def sources_block(view: OntologyView, element: dict, key: str) -> None:
+    """Every quoted source of an element: act, article / recital, offsets, the sentence; a button
+    per chunk opens it in Sources (the whole chunk text with every passage taken from it)."""
     provs = [p for p in element.get("provenance") or [] if isinstance(p, dict)]
     if not provs:
         st.info("No quoted source: the element has no provenance (e.g. derived by a rule).")
         return
+    for cid in dict.fromkeys(p.get("chunk_id") for p in provs if p.get("chunk_id")):
+        act = (view.chunk_texts.get(cid) or {}).get("celex") or None
+        st.button(f"Open chunk {cid} in Sources", key=f"src_{key}_{cid}",
+                  on_click=goto("Sources", chunk=cid, act=act))
     for p in provs:
         verdict = view.verdicts.get(p.get("chunk_id") or "")
         state = ("" if not verdict else " · chunk approved" if verdict.get("approved")
@@ -290,7 +299,7 @@ def entity_detail(view: OntologyView, name: str) -> None:
         graph_block(neighbourhood(view_graph(view), name, 1), center=name)
 
     st.markdown("**Where it comes from**")
-    sources_block(view, e)
+    sources_block(view, e, key=f"ent_{name}")
     examples = view.examples_of(name)
     patterns = view.patterns_of(name)
     if examples or patterns:
@@ -433,7 +442,7 @@ def rule_detail(view: OntologyView, rid: str) -> None:
                                    for c in constraints]), hide_index=True)
 
     st.markdown("**Where it comes from**")
-    sources_block(view, r)
+    sources_block(view, r, key=f"rule_{rid}")
     for cid in source_chunks(r):
         chunk = view.chunk_texts.get(cid)
         verdict = view.verdicts.get(cid)
@@ -450,8 +459,94 @@ def rule_detail(view: OntologyView, rid: str) -> None:
                 st.caption(f"Quote not found verbatim in the chunk text: {q[:120]}")
 
 
+MARKS = {"yes": "<mark style='background:#c8efd2'>", "no": "<mark style='background:#f9c9c0'>"}
+
+
+def sources_page(view: OntologyView) -> None:
+    st.header("Sources")
+    st.caption("From an act to its chunks, and in each chunk the passages the entities and rules were "
+               "extracted from: green = confirmed, red = not confirmed.")
+    rows = pd.DataFrame(view.chunk_rows())
+    if rows.empty:
+        st.info("No chunk in this run (no review or revision CSV, no provenance).")
+        return
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        act = pick("Act", sorted(rows["act"].unique()), "sel_act", "act_box")
+    review = c2.selectbox("Review of the chunk", [ALL, "Approved", "Not approved", "Not reviewed"],
+                          key="src_review")
+    table = rows[rows["act"] == act]
+    if review == "Approved":
+        table = table[table["approved"]]
+    elif review == "Not approved":
+        table = table[table["reviewed"] & ~table["approved"]]
+    elif review == "Not reviewed":
+        table = table[~table["reviewed"]]
+    st.dataframe(table.drop(columns=["act", "has_text"]), hide_index=True,
+                 column_config={k: st.column_config.CheckboxColumn() for k in ("reviewed", "approved")})
+    ids = table["chunk_id"].tolist()
+    if st.session_state.get("sel_chunk") not in ids:  # a chunk of another act or filtered out
+        st.session_state.pop("sel_chunk", None)
+        st.session_state.pop("chunk_box", None)
+    sections = dict(zip(rows["chunk_id"], rows["section"], strict=True))
+    cid = pick("Chunk", ids, "sel_chunk", "chunk_box",
+               fmt=lambda c: f"{c} · {sections.get(c) or '?'}")
+    if cid:
+        chunk_detail(view, cid)
+
+
+def chunk_detail(view: OntologyView, cid: str) -> None:
+    st.divider()
+    chunk = view.chunk_texts.get(cid) or {}
+    verdict = view.verdicts.get(cid)
+    st.subheader(cid)
+    if not verdict:
+        st.markdown(":gray-badge[No review found]")
+    elif verdict.get("approved"):
+        st.markdown(f":green-badge[Approved by the review · round {verdict.get('round')}]")
+    else:
+        st.markdown(f":red-badge[Not approved · round {verdict.get('round')}]")
+        st.markdown(f"- {html.escape(verdict_text(verdict))}")
+    history = view.history.get(cid) or []
+    if history:
+        with st.expander(f"Review rounds ({len(history)})"):
+            st.dataframe(pd.DataFrame([{
+                "round": h.get("round"), "approved": h.get("approved"),
+                "blocking": ", ".join(h.get("blocking") or []),
+                "score": h.get("overall_score"), "ODRL": h.get("odrl_compliance"),
+                "warnings": ", ".join(f"{c} x{n}" for c, n in (h.get("findings") or {}).items()),
+                "weaknesses": h.get("verified_weaknesses"), "note": h.get("note", "")} for h in history]),
+                hide_index=True, column_config={"approved": st.column_config.CheckboxColumn()})
+    quotes = view.chunk_quotes(cid)
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("**Chunk text**")
+        if chunk.get("text"):
+            marked, missing = highlight(chunk["text"], [(q["quote"], "yes" if q["confirmed"] else "no")
+                                                        for q in quotes], MARKS)
+            text_box(marked)
+            for q in missing:
+                st.caption(f"Quote not found verbatim in the chunk text: {q[:160]}")
+        else:
+            st.info("The chunk text is not in this run: only the quotes are shown on the right.")
+    with right:
+        st.markdown("**Extracted from this chunk**")
+        if not quotes:
+            st.caption("Nothing in the ontology quotes this chunk.")
+        seen = set()
+        for q in quotes:
+            mark = "✅" if q["confirmed"] else "❌"
+            if (q["what"], q["ref"]) not in seen:
+                seen.add((q["what"], q["ref"]))
+                page, kw = ("Entities", {"entity": q["ref"]}) if q["what"] == "entity" else ("Rules", {"rule": q["ref"]})
+                st.button(f"{mark} {q['what']} · {q['label']}", key=f"chunk_{cid}_{q['what']}_{q['ref']}",
+                          on_click=goto(page, **kw))
+            if not chunk.get("text"):
+                text_box(html.escape(q["quote"]))
+
+
 PAGES = {"Overview": overview_page, "Entities": entities_page, "Relationships": relationships_page,
-         "Rules": rules_page}
+         "Rules": rules_page, "Sources": sources_page}
 
 
 def main() -> None:

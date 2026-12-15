@@ -11,11 +11,13 @@ import pytest
 
 from eurlex_ontology_generation.viewer.data import (
     RunPaths,
+    chunk_header,
     chunk_verdicts,
     highlight,
     link_urls,
     load_run,
     location,
+    review_history,
     rule_label,
 )
 
@@ -248,6 +250,58 @@ def test_highlight_marks_quotes_and_escapes():
 def test_highlight_merges_overlapping_quotes():
     marked, _ = highlight("abc def ghi", ["abc def", "def ghi"])
     assert marked == "<mark>abc def ghi</mark>"
+
+
+def test_highlight_styles_and_priority():
+    styles = {"yes": "<mark class=y>", "no": "<mark class=n>"}
+    marked, _ = highlight("abc def ghi", [("abc def", "no"), ("def ghi", "yes")], styles)
+    assert marked == "<mark class=n>abc def</mark><mark class=y> ghi</mark>"  # "no" is last: wins
+    marked, _ = highlight("abc def", [("abc", "yes"), "def"], styles)
+    assert marked == "<mark class=y>abc</mark> <mark>def</mark>"
+
+
+def test_chunk_header():
+    assert chunk_header("§ Article 1(1)–(5)\n1. The Union shall") == "Article 1(1)–(5)"
+    assert chunk_header("No header") == ""
+    assert chunk_header("") == ""
+
+
+def test_review_history_keeps_every_round_in_order():
+    hist = review_history(REVIEWS.iloc[::-1])
+    assert [h["round"] for h in hist["32016D2371_8"]] == [0, 1]
+    assert [h["approved"] for h in hist["32016D2371_8"]] == [False, True]
+    assert hist["32016D2371_9"][0]["blocking"] == ["modal_mismatch"]
+
+
+def test_chunk_text_falls_back_to_the_revisions(tmp_path):
+    root = _write_flat(tmp_path / "run")
+    (root / "ontology_revisions").mkdir()
+    pd.DataFrame([{"chunk_id": "32016D2371_11", "round": "1", "CELEX": "32016D2371",
+                   "text": "§ Article 4\nThe Commission may give a grant."},
+                  {"chunk_id": "32016D2371_8", "round": "1", "CELEX": "32016D2371", "text": "other"}]
+                 ).to_csv(root / "ontology_revisions" / "part_000.csv", index=False)
+    v = load_run(root)
+    assert v.chunk_texts["32016D2371_11"]["text"].endswith("give a grant.")
+    assert v.chunk_texts["32016D2371_8"]["text"] == "The Commission shall manage the loan."  # review wins
+
+
+def test_chunk_ids_and_rows(view):
+    assert view.chunk_ids() == ["32016D2371_8", "32016D2371_9", "32016D2371_11", "32016D2371_12"]
+    rows = {r["chunk_id"]: r for r in view.chunk_rows()}
+    assert rows["32016D2371_8"]["approved"] and rows["32016D2371_8"]["round"] == 1
+    assert rows["32016D2371_8"]["rules"] == rows["32016D2371_8"]["rules_confirmed"] == len(["duty_1", "duty_2"])
+    assert rows["32016D2371_9"]["blocking"] == "modal_mismatch"
+    assert not rows["32016D2371_11"]["reviewed"] and not rows["32016D2371_11"]["has_text"]
+    assert rows["32016D2371_11"]["entities"] == len(["Grant", "EU_Commission"])
+    assert rows["32016D2371_11"]["entities_confirmed"] == 0
+
+
+def test_chunk_quotes(view):
+    quotes = view.chunk_quotes("32016D2371_11")
+    assert {(q["what"], q["ref"], q["confirmed"]) for q in quotes} == {
+        ("entity", "Grant", False), ("entity", "EU_Commission", False), ("rule", "perm_1", False)}
+    assert all(q["quote"] for q in quotes)
+    assert view.chunk_quotes("nope") == []
 
 
 def test_link_urls():

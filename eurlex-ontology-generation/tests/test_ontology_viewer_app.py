@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 from tests.test_ontology_viewer import BASELINE, _write_flat
 
 APP = Path(__file__).resolve().parents[1] / "src" / "eurlex_ontology_generation" / "viewer" / "app.py"
-PAGES = ["Overview", "Entities", "Relationships", "Rules"]
+PAGES = ["Overview", "Entities", "Relationships", "Rules", "Sources"]
 
 
 def _app(root: Path, monkeypatch) -> AppTest:
@@ -87,6 +87,43 @@ def test_graph_opens_an_entity(app):
     at.button(key="graph_open_btn").click().run()
     assert at.session_state["page"] == "Entities"
     assert at.selectbox(key="entity_box").value == "European_Commission"
+
+
+def test_sources_page_highlights_the_chunk(app):
+    at = _open(app, "Sources")
+    at.selectbox(key="chunk_box").set_value("32016D2371_8").run()
+    assert not at.exception, at.exception
+    html = " ".join(m.value for m in at.markdown)
+    assert "<mark style='background:#c8efd2'>The Commission shall manage the loan.</mark>" in html
+    assert "Approved by the review" in html
+    assert any("The loan shall be granted." in c.value for c in at.caption)  # quote not in the text
+
+
+def test_sources_page_without_chunk_text_lists_quotes(app):
+    at = _open(app, "Sources")
+    at.selectbox(key="src_review").set_value("Not reviewed").run()
+    at.selectbox(key="chunk_box").set_value("32016D2371_11").run()
+    assert any("chunk text is not in this run" in i.value for i in at.info)
+    assert "No review found" in " ".join(m.value for m in at.markdown)
+
+
+def test_rule_opens_its_chunk_and_the_chunk_opens_an_entity(app):
+    at = _open(app, "Rules")
+    at.selectbox(key="rule_box").set_value("duty_1").run()
+    at.button(key="src_rule_duty_1_32016D2371_8").click().run()
+    assert at.session_state["page"] == "Sources"
+    assert at.selectbox(key="chunk_box").value == "32016D2371_8"
+    at.button(key="chunk_32016D2371_8_entity_European_Commission").click().run()
+    assert at.session_state["page"] == "Entities"
+    assert at.selectbox(key="entity_box").value == "European_Commission"
+
+
+def test_chunk_choice_survives_a_page_change(app):
+    at = _open(app, "Sources")
+    at.selectbox(key="chunk_box").set_value("32016D2371_9").run()
+    _open(at, "Overview")
+    _open(at, "Sources")
+    assert at.selectbox(key="chunk_box").value == "32016D2371_9"
 
 
 def test_filters_narrow_the_table(app):

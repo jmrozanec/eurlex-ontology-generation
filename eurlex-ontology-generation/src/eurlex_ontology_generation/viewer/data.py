@@ -169,6 +169,7 @@ def load_run(root: str | Path) -> OntologyView:
     reviews = read_parts(paths.parts("reviews"),
                          ["batch_id", "chunk_id", "round", "CELEX", "text", "review", "status",
                           "automatic_checks", "approved"])
+    revisions = read_parts(paths.parts("revisions"), ["chunk_id", "round", "CELEX", "text"])
     return OntologyView(
         paths=paths,
         ontology=combine_layers(core, unreviewed),
@@ -177,15 +178,21 @@ def load_run(root: str | Path) -> OntologyView:
         export_summary=_json(paths.files["export_summary"], {}) or {},
         decisions=_jsonl(paths.files["decisions"]),
         verdicts=chunk_verdicts(reviews),
-        chunk_texts=_chunk_texts(reviews),
+        history=review_history(reviews),
+        chunk_texts=_chunk_texts(reviews, revisions),
     )
 
 
-def _chunk_texts(reviews: pd.DataFrame) -> dict[str, dict]:
-    if reviews.empty or "text" not in reviews.columns:
-        return {}
-    return {r["chunk_id"]: {"celex": r.get("CELEX", ""), "text": r.get("text", "")}
-            for r in latest_reviews(reviews).to_dict("records")}
+def _chunk_texts(reviews: pd.DataFrame, revisions: pd.DataFrame | None = None) -> dict[str, dict]:
+    """chunk_id -> {celex, text}: from the latest review, else from the latest revision."""
+    out: dict[str, dict] = {}
+    for table in (reviews, revisions if revisions is not None else pd.DataFrame()):
+        if table.empty or "text" not in table.columns:
+            continue
+        for r in latest_reviews(table).to_dict("records"):
+            if r["chunk_id"] not in out and r.get("text"):
+                out[r["chunk_id"]] = {"celex": r.get("CELEX", ""), "text": r["text"]}
+    return out
 
 
 # ------------------------------------------------------------------ the view
@@ -232,28 +239,55 @@ def _loose_find(text: str, quote: str) -> tuple[int, int] | None:
     return (m.start(), m.end()) if m else None
 
 
-def highlight(text: str, quotes: list[str]) -> tuple[str, list[str]]:
-    """HTML of `text` (escaped) with each quote found in it wrapped in <mark>, and the quotes
-    that were not found (shown apart, so nothing is hidden)."""
-    spans, missing = [], []
-    for q in dict.fromkeys(q.strip() for q in quotes if q and q.strip()):
+def highlight(text: str, quotes: list, styles: dict[str, str] | None = None) -> tuple[str, list[str]]:
+    """HTML of `text` (escaped) with each quote found in it marked, and the quotes that were not
+    found (shown apart, so nothing is hidden).
+
+    A quote is a string (plain <mark>) or (string, style); `styles` maps a style to its opening
+    tag, e.g. {"no": "<mark style='background:#fbd9d3'>"}. Where quotes overlap, the style that
+    comes later in `styles` wins (put the most important last)."""
+    styles = {"": "<mark>", **(styles or {})}
+    rank = {k: i + 1 for i, k in enumerate(styles)}
+    level = [0] * len(text)
+    missing = []
+    for raw, style in dict.fromkeys((q, "") if isinstance(q, str) else tuple(q) for q in quotes):
+        q = (raw or "").strip()
+        if not q:
+            continue
         span = _loose_find(text, q)
-        if span:
-            spans.append(span)
-        else:
+        if not span:
             missing.append(q)
-    merged: list[list[int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
+            continue
+        for i in range(*span):
+            level[i] = max(level[i], rank.get(style, 1))
+    by_rank = {v: styles[k] for k, v in rank.items()}
     out, pos = [], 0
-    for start, end in merged:
-        out += [html.escape(text[pos:start]), "<mark>", html.escape(text[start:end]), "</mark>"]
+    while pos < len(text):
+        end = pos
+        while end < len(text) and level[end] == level[pos]:
+            end += 1
+        piece = html.escape(text[pos:end])
+        out.append(f"{by_rank[level[pos]]}{piece}</mark>" if level[pos] else piece)
         pos = end
-    out.append(html.escape(text[pos:]))
-    return "".join(out), missing
+    return "".join(out), list(dict.fromkeys(missing))
+
+
+def chunk_header(text: str) -> str:
+    """Section label from the chunk's first line ('§ Article 1(1)–(5)' -> 'Article 1(1)–(5)')."""
+    first = (text or "").split("\n", 1)[0]
+    return first[1:].strip() if first.startswith("§") else ""
+
+
+def review_history(reviews: pd.DataFrame) -> dict[str, list[dict]]:
+    """chunk_id -> the verdict of every review round, oldest first."""
+    if reviews.empty:
+        return {}
+    out: dict[str, list[dict]] = {}
+    rnd = pd.to_numeric(reviews.get("round", pd.Series(0, index=reviews.index)), errors="coerce").fillna(0)
+    for row in reviews.assign(_r=rnd).sort_values("_r", kind="stable").to_dict("records"):
+        approved = str(row.get("approved", "")).strip().lower() in ("true", "1", "yes")
+        out.setdefault(row["chunk_id"], []).append({"chunk_id": row["chunk_id"], **chunk_verdict(row, approved)})
+    return out
 
 
 def link_urls(entity: dict) -> list[tuple[str, str, str]]:
@@ -280,6 +314,7 @@ class OntologyView:
     decisions: list[dict] = field(default_factory=list)
     verdicts: dict[str, dict] = field(default_factory=dict)
     chunk_texts: dict[str, dict] = field(default_factory=dict)
+    history: dict[str, list[dict]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.entities: dict[str, dict] = {}
@@ -377,6 +412,55 @@ class OntologyView:
         """Names of the entities and ids of the rules extracted from a chunk."""
         return {"entities": [n for n, e in self.entities.items() if chunk_id in source_chunks(e)],
                 "rules": [rid for rid, r in self.rules.items() if chunk_id in source_chunks(r)]}
+
+    def chunk_quotes(self, chunk_id: str) -> list[dict]:
+        """Every quote taken from a chunk: {what: entity|rule|constraint, ref, label, quote,
+        confirmed}. Constraints are listed under their rule (ref = rule id)."""
+        out = []
+
+        def add(what: str, ref: str, label: str, element: dict, confirmed: bool) -> None:
+            for p in _dicts(element.get("provenance")):
+                if p.get("chunk_id") == chunk_id and (p.get("quote") or p.get("fragment")):
+                    out.append({"what": what, "ref": ref, "label": label, "confirmed": confirmed,
+                                "quote": p.get("quote") or p.get("fragment"), "location": location(p)})
+
+        for name, e in self.entities.items():
+            add("entity", name, name, e, self.confirmation(e, entity=name).confirmed)
+        for rid, r in self.rules.items():
+            conf = self.confirmation(r, rule_id=rid).confirmed
+            add("rule", rid, f"{self.rule_kind[rid]}: {rule_label(r)}", r, conf)
+            for c in _dicts(r.get("constraints")):
+                add("constraint", rid, f"{c.get('left_operand')} {c.get('operator')} {c.get('right_operand')}",
+                    c, conf)
+        return out
+
+    def chunk_ids(self) -> list[str]:
+        """Chunks with a text in this run or quoted by an element, in act order."""
+        ids = dict.fromkeys(self.chunk_texts)
+        for x in [*self.entities.values(), *self.rules.values()]:
+            ids.update(dict.fromkeys(source_chunks(x)))
+
+        def order(cid: str) -> tuple:
+            celex, _, n = cid.rpartition("_")
+            return (celex, int(n)) if n.isdigit() else (cid, 0)
+        return sorted(ids, key=order)
+
+    def chunk_rows(self) -> list[dict]:
+        """One row per chunk: act, section, latest review verdict, what was extracted from it."""
+        rows = []
+        for cid in self.chunk_ids():
+            text = (self.chunk_texts.get(cid) or {}).get("text", "")
+            verdict = self.verdicts.get(cid) or {}
+            found = self.elements_of_chunk(cid)
+            ents = [self.confirmation(self.entities[n], entity=n).confirmed for n in found["entities"]]
+            rules = [self.confirmation(self.rules[r], rule_id=r).confirmed for r in found["rules"]]
+            rows.append({"chunk_id": cid, "act": (self.chunk_texts.get(cid) or {}).get("celex")
+                         or cid.rpartition("_")[0], "section": chunk_header(text),
+                         "reviewed": bool(verdict), "approved": bool(verdict.get("approved")),
+                         "round": verdict.get("round"), "blocking": ", ".join(verdict.get("blocking") or []),
+                         "entities": len(ents), "entities_confirmed": sum(ents),
+                         "rules": len(rules), "rules_confirmed": sum(rules), "has_text": bool(text)})
+        return rows
 
     def possible_duplicates(self, name: str) -> list[str]:
         """Other members of the entity-candidate clusters that contain `name`."""
