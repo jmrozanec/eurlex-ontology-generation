@@ -10,7 +10,7 @@ from streamlit.testing.v1 import AppTest
 from tests.test_ontology_viewer import BASELINE, _write_flat
 
 APP = Path(__file__).resolve().parents[1] / "src" / "eurlex_ontology_generation" / "viewer" / "app.py"
-PAGES = ["Overview", "Entities", "Rules"]
+PAGES = ["Overview", "Entities", "Relationships", "Rules"]
 
 
 def _app(root: Path, monkeypatch) -> AppTest:
@@ -65,6 +65,28 @@ def test_rule_detail_and_navigation_to_the_party(app):
     at.button(key="rule_European_Commission_duty_1").click().run()
     assert at.session_state["page"] == "Rules"
     assert at.selectbox(key="rule_box").value == "duty_1"
+
+
+def test_relationships_page_draws_the_graph(app):
+    at = _open(app, "Relationships")
+    at.selectbox(key="graph_entity_box").set_value("Loan").run()
+    assert not at.exception, at.exception
+    charts = at.get("graphviz_chart")
+    assert charts and '"Loan" [label="Loan"' in charts[0].proto.spec
+    at.radio(key="graph_mode").set_value("One act").run()
+    assert '"Grant"' in at.get("graphviz_chart")[0].proto.spec
+    at.radio(key="graph_mode").set_value("Everything").run()
+    at.checkbox(key="graph_unconfirmed").uncheck().run()
+    assert '"Grant"' not in at.get("graphviz_chart")[0].proto.spec
+
+
+def test_graph_opens_an_entity(app):
+    at = _open(app, "Relationships")
+    at.selectbox(key="graph_entity_box").set_value("Loan").run()
+    at.selectbox(key="graph_open").set_value("European_Commission").run()
+    at.button(key="graph_open_btn").click().run()
+    assert at.session_state["page"] == "Entities"
+    assert at.selectbox(key="entity_box").value == "European_Commission"
 
 
 def test_filters_narrow_the_table(app):

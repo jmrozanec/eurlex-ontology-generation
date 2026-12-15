@@ -37,6 +37,12 @@ from eurlex_ontology_generation.viewer.data import (  # noqa: E402
     rule_label,
     source_chunks,
 )
+from eurlex_ontology_generation.viewer.graph import (  # noqa: E402
+    act_graph,
+    build_graph,
+    neighbourhood,
+    to_dot,
+)
 
 ALL, YES, NO = "All", "Confirmed", "Not confirmed"
 STATUS_HELP = {
@@ -59,6 +65,15 @@ def cli_root() -> str:
 @st.cache_resource(max_entries=4, show_spinner="Loading the ontology...")
 def load(root: str, signature: tuple) -> OntologyView:  # noqa: ARG001 - signature is the cache key
     return load_run(root)
+
+
+@st.cache_resource(max_entries=16, show_spinner=False)
+def graph_of(root: str, signature: tuple, rules: bool, hierarchy: bool, unconfirmed: bool):
+    return build_graph(load(root, signature), rules=rules, hierarchy=hierarchy, unconfirmed=unconfirmed)
+
+
+def view_graph(view: OntologyView, *, rules: bool = True, hierarchy: bool = True, unconfirmed: bool = True):
+    return graph_of(str(view.paths.root), view.paths.signature(), rules, hierarchy, unconfirmed)
 
 
 def run_options(default: str) -> list[str]:
@@ -271,6 +286,9 @@ def entity_detail(view: OntologyView, name: str) -> None:
         st.button(f"{'✅' if conf.confirmed else '❌'} {view.rule_kind[rid]} · {role} · {rule_label(r)}",
                   key=f"rule_{name}_{rid}", on_click=goto("Rules", rule=rid))
 
+    with st.expander("Graph around this entity"):
+        graph_block(neighbourhood(view_graph(view), name, 1), center=name)
+
     st.markdown("**Where it comes from**")
     sources_block(view, e)
     examples = view.examples_of(name)
@@ -295,6 +313,74 @@ def relations_block(view: OntologyView, name: str) -> None:
                   disabled=other not in view.entities)
     if not edges:
         st.caption("No relationship with other entities.")
+
+
+GRAPH_LEGEND = ("Nodes: box = class, ellipse = individual, note = upper-ontology class, "
+                "green = confirmed, red = not confirmed, grey = outside the ontology. "
+                "Edges: blue = duty, green = permission, red = prohibition (party → asset), "
+                "black = relationship, dotted = hierarchy, dashed = not confirmed.")
+
+
+def graph_block(g, center: str | None = None) -> None:
+    if g.number_of_nodes() == 0:
+        st.info("Nothing to draw.")
+        return
+    dot, truncated = to_dot(g, center=center)
+    st.graphviz_chart(dot, width="stretch")
+    st.caption(f"{g.number_of_nodes()} nodes, {g.number_of_edges()} edges. " + GRAPH_LEGEND)
+    if truncated:
+        st.warning("Too many nodes: only the best connected ones are drawn. Narrow the view.")
+
+
+def relationships_page(view: OntologyView) -> None:
+    st.header("Relationships")
+    st.caption("A relationship has no quoted source of its own: its evidence is the source of the "
+               "entities it links (open them in Entities).")
+    df = pd.DataFrame(view.relationship_rows())
+    if df.empty:
+        st.info("No relationships in this run.")
+    else:
+        c1, c2, c3 = st.columns([3, 2, 2])
+        text = c1.text_input("Search source or target", key="rel_text")
+        relations = c2.multiselect("Relation", sorted(df["relation"].dropna().unique()), key="rel_relation")
+        conf = c3.selectbox("State", [ALL, YES, NO], key="rel_conf")
+        if text:
+            hay = df[["source", "target"]].fillna("").agg(" ".join, axis=1)
+            df = df[hay.str.contains(text, case=False, regex=False)]
+        if relations:
+            df = df[df["relation"].isin(relations)]
+        df = apply_confirmed(df, conf)
+        st.caption(f"{len(df)} relationships")
+        st.dataframe(df, hide_index=True, column_config={"confirmed": st.column_config.CheckboxColumn(),
+                                                          "controlled": st.column_config.CheckboxColumn()})
+
+    st.subheader("Graph")
+    c1, c2, c3, c4 = st.columns(4)
+    mode = c1.radio("Show", ["Around an entity", "One act", "Everything"], key="graph_mode")
+    rules = c2.checkbox("Rules", value=True, key="graph_rules")
+    hierarchy = c3.checkbox("Hierarchy", value=True, key="graph_hierarchy")
+    unconfirmed = c4.checkbox("Not confirmed elements", value=True, key="graph_unconfirmed")
+    g = view_graph(view, rules=rules, hierarchy=hierarchy, unconfirmed=unconfirmed)
+    center = None
+    if mode == "Around an entity":
+        left, right = st.columns([3, 1])
+        with left:
+            center = pick("Entity", sorted(n for n in g.nodes if n in view.entities), "sel_entity",
+                          "graph_entity_box")
+        depth = right.slider("Steps", 1, 3, 1, key="graph_depth")
+        sub = neighbourhood(g, center, depth) if center else g.subgraph([])
+    elif mode == "One act":
+        acts = view.acts()
+        act = st.selectbox("Act", acts, key="graph_act") if acts else None
+        sub = act_graph(g, act) if act else g.subgraph([])
+    else:
+        sub = g
+    graph_block(sub, center=center)
+    entities = sorted(n for n in sub.nodes if n in view.entities)
+    if entities:
+        left, right = st.columns([3, 1])
+        target = left.selectbox("Open an entity of the graph", entities, key="graph_open")
+        right.button("Open in Entities", key="graph_open_btn", on_click=goto("Entities", entity=target))
 
 
 def rules_page(view: OntologyView) -> None:
@@ -364,7 +450,8 @@ def rule_detail(view: OntologyView, rid: str) -> None:
                 st.caption(f"Quote not found verbatim in the chunk text: {q[:120]}")
 
 
-PAGES = {"Overview": overview_page, "Entities": entities_page, "Rules": rules_page}
+PAGES = {"Overview": overview_page, "Entities": entities_page, "Relationships": relationships_page,
+         "Rules": rules_page}
 
 
 def main() -> None:
