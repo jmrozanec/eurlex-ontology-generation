@@ -1,0 +1,390 @@
+"""Ontology viewer: a read-only view of the ontology being built.
+
+    uv run streamlit run src/eurlex_ontology_generation/viewer/app.py -- --root <run folder>
+
+<run folder> is the project root (default: the live outputs under data/) or a snapshot such as
+data/09_baseline/<run>/; ONTOLOGY_VIEWER_ROOT sets the default too. The sidebar can switch to any
+run under data/09_baseline/. The page reloads the files when the pipeline rewrites them.
+
+It shows the entities, relationships and rules, where each one comes from in the source text, and
+whether it is confirmed (core layer) or not (unreviewed layer, with the review's reasons). It never
+writes: decisions are taken elsewhere (curation agent, scripts/curation.py).
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+if importlib.util.find_spec("eurlex_ontology_generation") is None:  # checkout without the package installed
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from eurlex_ontology_generation.utils.review_layers import verdict_text  # noqa: E402
+from eurlex_ontology_generation.viewer.data import (  # noqa: E402
+    STATUS_LABEL,
+    OntologyView,
+    RunPaths,
+    highlight,
+    link_urls,
+    load_run,
+    location,
+    rule_label,
+    source_chunks,
+)
+
+ALL, YES, NO = "All", "Confirmed", "Not confirmed"
+STATUS_HELP = {
+    "approved": "Supported by at least one chunk that a re-review approved.",
+    "human_approved": "Promoted to the core by an accepted curation decision.",
+    "referenced_by_core_rule": "No approved chunk, but a core rule uses it: kept so the rule is complete.",
+    "unreviewed": "Only from chunks that never passed review: the reasons are the review's findings.",
+    "rejected": "Kept out of the core by an accepted curation decision.",
+}
+
+
+# ------------------------------------------------------------------ loading
+def cli_root() -> str:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=os.environ.get("ONTOLOGY_VIEWER_ROOT", "."))
+    a, _ = ap.parse_known_args(sys.argv[1:])
+    return a.root
+
+
+@st.cache_resource(max_entries=4, show_spinner="Loading the ontology...")
+def load(root: str, signature: tuple) -> OntologyView:  # noqa: ARG001 - signature is the cache key
+    return load_run(root)
+
+
+def run_options(default: str) -> list[str]:
+    """The default run, then the snapshots under data/09_baseline/ (newest first)."""
+    base = Path("data") / "09_baseline"
+    snaps = sorted((p for p in base.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime,
+                   reverse=True) if base.is_dir() else []
+    return list(dict.fromkeys([default, *(str(p) for p in snaps)]))
+
+
+# ------------------------------------------------------------------ small helpers
+def goto(page: str, entity: str | None = None, rule: str | None = None):
+    """Button callback: open a page with an entity or a rule selected."""
+    def cb() -> None:
+        st.session_state.page = page
+        if entity:
+            st.session_state.sel_entity = st.session_state.entity_box = entity
+        if rule:
+            st.session_state.sel_rule = st.session_state.rule_box = rule
+    return cb
+
+
+def badge(confirmed: bool, label: str) -> str:
+    return f":green-badge[Confirmed · {label}]" if confirmed else f":red-badge[Not confirmed · {label}]"
+
+
+def text_box(inner_html: str) -> None:
+    """Source text in a bordered box (already escaped HTML; `$` escaped so it is not LaTeX)."""
+    st.markdown(
+        "<div style='white-space:pre-wrap;border-left:3px solid #999;padding:0.4em 0.8em;"
+        f"background:rgba(128,128,128,0.08)'>{inner_html.replace('$', '&#36;')}</div>",
+        unsafe_allow_html=True)
+
+
+def confirmation_block(view: OntologyView, element: dict, *, entity: str | None = None,
+                       rule_id: str | None = None) -> None:
+    conf = view.confirmation(element, entity=entity, rule_id=rule_id)
+    st.markdown(badge(conf.confirmed, conf.label) + f" &nbsp; layer: `{conf.layer}`")
+    st.caption(STATUS_HELP.get(conf.status, ""))
+    for r in conf.reasons:
+        st.markdown(f"- {html.escape(r)}")
+    for n in conf.notes:
+        st.warning(n, icon="⏳")
+
+
+def sources_block(view: OntologyView, element: dict) -> None:
+    """Every quoted source of an element: act, article / recital, offsets, the sentence."""
+    provs = [p for p in element.get("provenance") or [] if isinstance(p, dict)]
+    if not provs:
+        st.info("No quoted source: the element has no provenance (e.g. derived by a rule).")
+        return
+    for p in provs:
+        verdict = view.verdicts.get(p.get("chunk_id") or "")
+        state = ("" if not verdict else " · chunk approved" if verdict.get("approved")
+                 else " · chunk not approved")
+        st.markdown(f"**{html.escape(location(p))}** · chunk `{p.get('chunk_id')}` · "
+                    f"chars {p.get('start')}–{p.get('end')} · match `{p.get('match', '?')}`{state}")
+        text_box(html.escape(p.get("quote") or p.get("fragment") or ""))
+
+
+def apply_confirmed(df: pd.DataFrame, choice: str) -> pd.DataFrame:
+    if choice == YES:
+        return df[df["confirmed"]]
+    if choice == NO:
+        return df[~df["confirmed"]]
+    return df
+
+
+def pick(label: str, options: list[str], sel_key: str, box_key: str, fmt=None) -> str | None:
+    """Selectbox that keeps its choice across pages (sel_key) and follows goto() callbacks."""
+    if not options:
+        st.info("Nothing matches the filters.")
+        return None
+    current = st.session_state.get(sel_key)
+    if current and current not in options:
+        options = [current, *options]
+    if st.session_state.get(box_key) in options:  # set by the widget itself or by goto()
+        choice = st.selectbox(label, options, key=box_key, format_func=fmt or str)
+    else:
+        st.session_state.pop(box_key, None)
+        choice = st.selectbox(label, options, index=options.index(current) if current in options else 0,
+                              key=box_key, format_func=fmt or str)
+    st.session_state[sel_key] = choice
+    return choice
+
+
+# ------------------------------------------------------------------ pages
+def overview_page(view: OntologyView) -> None:
+    st.header("Overview")
+    st.caption(f"Run folder: `{view.paths.root}`")
+    counts = view.counts()["confirmed"]
+    ent = [counts["classes"], counts["individuals"]]
+    rules = [counts[k] for k in ("permission", "prohibition", "duty")]
+    c1, c2, c3 = st.columns(3)
+    for col, name, parts in ((c1, "Entities", ent), (c2, "Rules", rules),
+                             (c3, "Relationships", [counts["relationships"]])):
+        yes = sum(p["confirmed"] for p in parts)
+        total = yes + sum(p["not_confirmed"] for p in parts)
+        col.metric(name, total, f"{yes} confirmed, {total - yes} not", delta_color="off")
+
+    st.subheader("Confirmed and not confirmed, by type")
+    st.dataframe(pd.DataFrame([{"type": k, **v, "total": v["confirmed"] + v["not_confirmed"]}
+                               for k, v in counts.items()]), hide_index=True)
+
+    st.subheader("By act")
+    rows = []
+    for kind, table in (("entities", pd.DataFrame(view.entity_rows())), ("rules", pd.DataFrame(view.rule_rows()))):
+        if table.empty:
+            continue
+        for act, g in table.assign(act=table["acts"].str.split(", ")).explode("act").groupby("act"):
+            rows.append({"act": act, "what": kind, "confirmed": int(g["confirmed"].sum()),
+                         "not_confirmed": int((~g["confirmed"]).sum())})
+    if rows:
+        table = pd.DataFrame(rows).pivot_table(index="act", columns="what",
+                                               values=["confirmed", "not_confirmed"], fill_value=0)
+        table.columns = [f"{what} {state}" for state, what in table.columns]
+        st.dataframe(table)
+
+    st.subheader("Validation (SHACL)")
+    summary = view.export_summary
+    if not summary:
+        st.info("No export summary in this run (ontology_export_summary.json).")
+    else:
+        for name, shacl in (("Core", summary.get("shacl") or {}),
+                            ("Unreviewed layer (with the core)",
+                             (summary.get("unreviewed_layer") or {}).get("shacl_with_core") or {})):
+            ok = shacl.get("conforms_without_violations")
+            sev = ", ".join(f"{k}: {v}" for k, v in (shacl.get("results_by_severity") or {}).items())
+            st.markdown(f"**{name}:** " + (":green[no violations]" if ok else ":red[violations]")
+                        + (f" · {sev}" if sev else ""))
+            if shacl.get("results"):
+                with st.expander(f"{name}: SHACL messages"):
+                    st.dataframe(pd.DataFrame([{"severity": r.get("severity"), "message": r.get("message"),
+                                                "count": r.get("count"),
+                                                "examples": ", ".join(map(str, r.get("examples") or []))}
+                                               for r in shacl["results"]]), hide_index=True)
+
+    st.subheader("What the states mean")
+    st.dataframe(pd.DataFrame([{"status": s, "shown as": STATUS_LABEL[s],
+                                "confirmed": s in ("approved", "human_approved", "referenced_by_core_rule"),
+                                "meaning": STATUS_HELP[s]} for s in STATUS_LABEL]), hide_index=True)
+    st.caption("Notes (⏳) mark what still waits for a person: links chosen by a model, possible "
+               "duplicates, pending curation decisions. They do not change the state.")
+    missing = view.missing_files()
+    if missing:
+        st.caption("Not in this run: " + ", ".join(missing))
+
+
+def entities_page(view: OntologyView) -> None:
+    st.header("Entities")
+    df = pd.DataFrame(view.entity_rows())
+    c1, c2, c3, c4, c5 = st.columns([3, 2, 2, 2, 2])
+    text = c1.text_input("Search name or description", key="ent_text")
+    kinds = c2.multiselect("Kind", sorted(df["kind"].unique()), key="ent_kind")
+    types = c3.multiselect("Type", sorted(df["type"].dropna().unique()), key="ent_type")
+    conf = c4.selectbox("State", [ALL, YES, NO], key="ent_conf")
+    act = c5.selectbox("Act", [ALL, *view.acts()], key="ent_act")
+    if text:
+        df = df[df["name"].str.contains(text, case=False, regex=False)
+                | df["description"].str.contains(text, case=False, regex=False)]
+    if kinds:
+        df = df[df["kind"].isin(kinds)]
+    if types:
+        df = df[df["type"].isin(types)]
+    if act != ALL:
+        df = df[df["acts"].str.contains(act, regex=False)]
+    df = apply_confirmed(df, conf)
+    st.caption(f"{len(df)} entities")
+    st.dataframe(df.drop(columns=["description"]), hide_index=True, height=300,
+                 column_config={"confirmed": st.column_config.CheckboxColumn(),
+                                "pending": st.column_config.CheckboxColumn("waits for a person")})
+    name = pick("Entity", df["name"].tolist(), "sel_entity", "entity_box")
+    if name:
+        entity_detail(view, name)
+
+
+def entity_detail(view: OntologyView, name: str) -> None:
+    e = view.entity(name) or {}
+    st.divider()
+    st.subheader(name)
+    up = e.get("is_a") or e.get("instance_of")
+    st.markdown(f"{view.entity_kind.get(name, '?')} · type `{e.get('type')}`"
+                + (f" · {'is a' if e.get('is_a') else 'instance of'} `{up}`" if up else "")
+                + f" · from {', '.join(e.get('sources') or []) or '?'}")
+    if e.get("description"):
+        st.write(e["description"])
+    confirmation_block(view, e, entity=name)
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Identifiers**")
+        links = link_urls(e)
+        for src, label, url in links:
+            status = (e.get("link_status") or {}).get(src.lower(), "")
+            st.markdown(f"- {src}: [{label}]({url})" + (f" · {status}" if status else ""))
+        if not links:
+            st.caption("No identifier applied.")
+        if e.get("merged_from"):
+            st.markdown("**Merged from:** " + ", ".join(f"`{m}`" for m in e["merged_from"]))
+    with right:
+        relations_block(view, name)
+
+    st.markdown("**Rules that use it**")
+    used = view.rules_of_entity(name)
+    if not used:
+        st.caption("No rule uses this entity.")
+    for rid, role in used:
+        r = view.rules[rid]
+        conf = view.confirmation(r, rule_id=rid)
+        st.button(f"{'✅' if conf.confirmed else '❌'} {view.rule_kind[rid]} · {role} · {rule_label(r)}",
+                  key=f"rule_{name}_{rid}", on_click=goto("Rules", rule=rid))
+
+    st.markdown("**Where it comes from**")
+    sources_block(view, e)
+    examples = view.examples_of(name)
+    patterns = view.patterns_of(name)
+    if examples or patterns:
+        with st.expander(f"Examples ({len(examples)}) and legal patterns ({len(patterns)})"):
+            for x in examples:
+                st.markdown(f"- example `{x.get('example_value')}`: {html.escape(x.get('source_context') or '')}")
+            for p in patterns:
+                st.markdown(f"- pattern **{p.get('pattern_name')}**: {', '.join(p.get('entities_involved') or [])}")
+
+
+def relations_block(view: OntologyView, name: str) -> None:
+    """Relationships in and out of an entity and the entities below it; a click opens the other end."""
+    rel = view.relations_of(name)
+    st.markdown("**Relationships**")
+    edges = ([(f"{name} → {r.get('relation')} → {r.get('target')}", r.get("target")) for r in rel["out"]]
+             + [(f"{r.get('source')} → {r.get('relation')} → {name}", r.get("source")) for r in rel["in"]]
+             + [(f"{h['source']} → {h['relation']} → {name}", h["source"]) for h in rel["down"]])
+    for i, (label, other) in enumerate(edges):
+        st.button(label, key=f"edge_{name}_{i}", on_click=goto("Entities", entity=other),
+                  disabled=other not in view.entities)
+    if not edges:
+        st.caption("No relationship with other entities.")
+
+
+def rules_page(view: OntologyView) -> None:
+    st.header("Rules")
+    df = pd.DataFrame(view.rule_rows())
+    if df.empty:
+        st.info("No rules in this run.")
+        return
+    c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
+    text = c1.text_input("Search party, action or asset", key="rule_text")
+    kinds = c2.multiselect("Kind", ["permission", "prohibition", "duty"], key="rule_kind")
+    conf = c3.selectbox("State", [ALL, YES, NO], key="rule_conf")
+    act = c4.selectbox("Act", [ALL, *view.acts()], key="rule_act")
+    if text:
+        hay = df[["party", "action", "asset"]].fillna("").agg(" ".join, axis=1)
+        df = df[hay.str.contains(text, case=False, regex=False)]
+    if kinds:
+        df = df[df["kind"].isin(kinds)]
+    if act != ALL:
+        df = df[df["acts"].str.contains(act, regex=False)]
+    df = apply_confirmed(df, conf)
+    st.caption(f"{len(df)} rules")
+    st.dataframe(df, hide_index=True, height=300,
+                 column_config={"confirmed": st.column_config.CheckboxColumn()})
+    rid = pick("Rule", df["id"].tolist(), "sel_rule", "rule_box",
+               fmt=lambda i: f"{i} · {rule_label(view.rules[i])}" if i in view.rules else i)
+    if rid:
+        rule_detail(view, rid)
+
+
+def rule_detail(view: OntologyView, rid: str) -> None:
+    r = view.rule(rid) or {}
+    st.divider()
+    st.subheader(f"{view.rule_kind.get(rid, 'rule')}: {rule_label(r)}")
+    confirmation_block(view, r, rule_id=rid)
+    c1, c2, c3 = st.columns(3)
+    for col, role in ((c1, "party"), (c3, "asset")):
+        val = r.get(role)
+        col.markdown(f"**{role}**")
+        col.button(val or "?", key=f"{role}_{rid}", on_click=goto("Entities", entity=val),
+                   disabled=val not in view.entities)
+    c2.markdown("**action**")
+    c2.markdown(f"`{r.get('action')}`" + (f" (ODRL `{r['odrl_parent_action']}`)" if r.get("odrl_parent_action") else ""))
+    details = {k: r.get(k) for k in ("action_object", "action_label", "provision", "id") if r.get(k)}
+    st.dataframe(pd.DataFrame([{"field": k, "value": str(v)} for k, v in details.items()]), hide_index=True)
+    constraints = [c for c in r.get("constraints") or [] if isinstance(c, dict)]
+    if constraints:
+        st.markdown("**Constraints**")
+        st.dataframe(pd.DataFrame([{k: c.get(k) for k in ("left_operand", "operator", "right_operand", "unit")}
+                                   for c in constraints]), hide_index=True)
+
+    st.markdown("**Where it comes from**")
+    sources_block(view, r)
+    for cid in source_chunks(r):
+        chunk = view.chunk_texts.get(cid)
+        verdict = view.verdicts.get(cid)
+        title = f"Chunk {cid}: " + ("approved" if verdict and verdict.get("approved") else
+                                    verdict_text(verdict) if verdict else "no review found")
+        with st.expander(title):
+            if not chunk:
+                st.caption("The chunk text is not in this run (no review CSV).")
+                continue
+            quotes = [p.get("quote") or "" for p in r.get("provenance") or [] if p.get("chunk_id") == cid]
+            marked, missing = highlight(chunk["text"], quotes)
+            text_box(marked)
+            for q in missing:
+                st.caption(f"Quote not found verbatim in the chunk text: {q[:120]}")
+
+
+PAGES = {"Overview": overview_page, "Entities": entities_page, "Rules": rules_page}
+
+
+def main() -> None:
+    st.set_page_config(page_title="EurLex ontology viewer", layout="wide")
+    with st.sidebar:
+        st.header("Ontology viewer")
+        st.caption("Read-only: nothing here changes the ontology.")
+        options = run_options(cli_root())
+        root = st.selectbox("Run", options, key="run_root")
+        other = st.text_input("…or another folder", key="run_other").strip()
+        root = other or root
+        if st.button("Reload files"):
+            load.clear()
+        page = st.radio("Page", list(PAGES), key="page")
+    view = load(root, RunPaths.discover(root).signature())
+    if view.empty:
+        st.warning(f"No ontology found under `{root}`. Expected eurlex_odrl_ontology_refined.json "
+                   "(flat) or data/07_model_output/ (project root).")
+        st.stop()
+    PAGES[page](view)
+
+
+main()

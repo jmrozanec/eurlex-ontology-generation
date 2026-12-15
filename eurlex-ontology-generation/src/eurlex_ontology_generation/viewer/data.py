@@ -12,7 +12,9 @@ decisions are shown as notes: they do not change the layer.
 """
 from __future__ import annotations
 
+import html
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -216,6 +218,56 @@ def location(prov: dict) -> str:
     elif prov.get("recital"):
         where = f"Recital {prov['recital']}"
     return ", ".join(x for x in (prov.get("celex"), where) if x)
+
+
+def _loose_find(text: str, quote: str) -> tuple[int, int] | None:
+    """Span of `quote` in `text`, exact or with any whitespace between the words."""
+    i = text.find(quote)
+    if i >= 0:
+        return i, i + len(quote)
+    words = quote.split()
+    if not words:
+        return None
+    m = re.search(r"\s+".join(re.escape(w) for w in words), text)
+    return (m.start(), m.end()) if m else None
+
+
+def highlight(text: str, quotes: list[str]) -> tuple[str, list[str]]:
+    """HTML of `text` (escaped) with each quote found in it wrapped in <mark>, and the quotes
+    that were not found (shown apart, so nothing is hidden)."""
+    spans, missing = [], []
+    for q in dict.fromkeys(q.strip() for q in quotes if q and q.strip()):
+        span = _loose_find(text, q)
+        if span:
+            spans.append(span)
+        else:
+            missing.append(q)
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out, pos = [], 0
+    for start, end in merged:
+        out += [html.escape(text[pos:start]), "<mark>", html.escape(text[start:end]), "</mark>"]
+        pos = end
+    out.append(html.escape(text[pos:]))
+    return "".join(out), missing
+
+
+def link_urls(entity: dict) -> list[tuple[str, str, str]]:
+    """(source, label, url) of the identifiers applied to an entity: Wikidata, EuroVoc, IRI."""
+    out = []
+    qid = entity.get("wikidata")
+    if qid:
+        out.append(("Wikidata", str(qid), f"https://www.wikidata.org/wiki/{qid}"))
+    ev = entity.get("eurovoc") if isinstance(entity.get("eurovoc"), dict) else None
+    if ev and ev.get("id"):
+        out.append(("EuroVoc", f"{ev.get('label') or ev['id']} ({ev.get('relation', '?')})", ev["id"]))
+    if entity.get("iri"):
+        out.append(("IRI", str(entity["iri"]), str(entity["iri"])))
+    return out
 
 
 @dataclass

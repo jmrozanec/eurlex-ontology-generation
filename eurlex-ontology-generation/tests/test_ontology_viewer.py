@@ -12,6 +12,8 @@ import pytest
 from eurlex_ontology_generation.viewer.data import (
     RunPaths,
     chunk_verdicts,
+    highlight,
+    link_urls,
     load_run,
     location,
     rule_label,
@@ -233,6 +235,29 @@ def test_rule_label_and_location():
     assert location({"celex": "X", "article": "4", "paragraph": 5}) == "X, Article 4 par. 5"
     assert location({"celex": "X", "recital": 3}) == "X, Recital 3"
     assert location({"celex": "X", "section": "Annex"}) == "X, Annex"
+
+
+def test_highlight_marks_quotes_and_escapes():
+    text = "Art 1.\nThe Commission shall   manage <the> loan. Jordan shall repay."
+    marked, missing = highlight(text, ["The Commission shall manage <the> loan.", "Jordan shall", "absent"])
+    assert marked == ("Art 1.\n<mark>The Commission shall   manage &lt;the&gt; loan.</mark> "
+                      "<mark>Jordan shall</mark> repay.")
+    assert missing == ["absent"]
+
+
+def test_highlight_merges_overlapping_quotes():
+    marked, _ = highlight("abc def ghi", ["abc def", "def ghi"])
+    assert marked == "<mark>abc def ghi</mark>"
+
+
+def test_link_urls():
+    links = link_urls({"wikidata": "Q8880", "iri": "http://publications.europa.eu/resource/authority/corporate-body/COM",
+                       "eurovoc": {"id": "http://eurovoc.europa.eu/4038", "label": "European Commission",
+                                   "relation": "exact"}})
+    assert links[0] == ("Wikidata", "Q8880", "https://www.wikidata.org/wiki/Q8880")
+    assert links[1] == ("EuroVoc", "European Commission (exact)", "http://eurovoc.europa.eu/4038")
+    assert links[2][0] == "IRI"
+    assert link_urls({}) == []
 
 
 def test_chunk_verdicts_use_the_latest_round():
