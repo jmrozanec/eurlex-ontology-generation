@@ -43,6 +43,10 @@ from eurlex_ontology_generation.viewer.graph import (  # noqa: E402
     neighbourhood,
     to_dot,
 )
+from eurlex_ontology_generation.viewer.progress import (  # noqa: E402
+    Progress,
+    load_progress,
+)
 
 ALL, YES, NO = "All", "Confirmed", "Not confirmed"
 STATUS_HELP = {
@@ -65,6 +69,18 @@ def cli_root() -> str:
 @st.cache_resource(max_entries=4, show_spinner="Loading the ontology...")
 def load(root: str, signature: tuple) -> OntologyView:  # noqa: ARG001 - signature is the cache key
     return load_run(root)
+
+
+@st.cache_resource(max_entries=4, show_spinner="Reading the pipeline tables...")
+def progress_of(root: str, signature: tuple) -> Progress:  # noqa: ARG001 - signature is the cache key
+    return load_progress(root)
+
+
+@st.fragment(run_every=30)
+def watch(root: str, signature: tuple) -> None:
+    """Every 30 s: reload the whole page if the pipeline wrote a file since the last load."""
+    if RunPaths.discover(root).signature() != signature:
+        st.rerun()
 
 
 @st.cache_resource(max_entries=16, show_spinner=False)
@@ -545,8 +561,90 @@ def chunk_detail(view: OntologyView, cid: str) -> None:
                 text_box(html.escape(q["quote"]))
 
 
+def progress_page(view: OntologyView) -> None:  # noqa: PLR0912, PLR0915 - one section after the other
+    st.header("Progress")
+    prog = progress_of(str(view.paths.root), view.paths.signature())
+    last = prog.last_update()
+    st.caption(f"Run folder: `{view.paths.root}`" + (f" · last change {last:%Y-%m-%d %H:%M}" if last else ""))
+
+    st.subheader("Batches")
+    b = prog.batches()
+    if not b:
+        st.info("No batch manifest in this run (data/03_primary/chunk_batch_manifest.csv).")
+    else:
+        st.progress(b["done"], text=f"{b['chunks']['completed']:,} of {b['total_chunks']:,} chunks completed "
+                                    f"({b['done']:.2%}), {b['batches']['completed']:,} of {b['total_batches']:,} batches")
+        cols = st.columns(len(b["batches"]))
+        for col, (status, n) in zip(cols, b["batches"].items(), strict=True):
+            col.metric(f"Batches {status}", f"{n:,}", f"{b['chunks'][status]:,} chunks", delta_color="off")
+        problems = prog.problem_batches()
+        if not problems.empty:
+            st.warning(f"{len(problems)} batch(es) failed or still running.")
+            st.dataframe(problems, hide_index=True)
+
+    st.subheader("Chunks through the pipeline")
+    steps = prog.steps()
+    for col, (name, n) in zip(st.columns(len(steps)), steps.items(), strict=True):
+        col.metric(name.replace("_", " ").capitalize(), n)
+    st.caption("Approved = approved by its latest review. Final ontology = chunks whose latest revision "
+               "holds the ontology that goes to the merge.")
+    rounds = prog.rounds()
+    if not rounds.empty:
+        st.dataframe(rounds, hide_index=True)
+        st.caption("Review N reads revision N (round 0 = first draft); revision N reads review N-1.")
+    if not prog.issues.empty:
+        with st.expander(f"Logged chunk problems ({len(prog.issues)}, logs/chunk_issues.csv)"):
+            st.dataframe(prog.issues.iloc[::-1], hide_index=True)
+
+    st.subheader("Merge")
+    parts = prog.partitions()
+    if parts.empty:
+        st.info("No part CSV and no merge output in this run.")
+    else:
+        st.dataframe(parts, hide_index=True, column_config={
+            "merged": st.column_config.CheckboxColumn(),
+            "coverage": st.column_config.NumberColumn(format="percent")})
+    if prog.merged_chunks is None:
+        st.caption("No merge output yet: the chunks waiting for the merge cannot be told apart.")
+    else:
+        waiting = prog.waiting_for_merge()
+        if waiting:
+            st.warning(f"{len(waiting)} chunk(s) have a final revision but are not in the merge yet: "
+                       + ", ".join(waiting[:30]) + (" ..." if len(waiting) > 30 else ""))  # noqa: PLR2004
+        else:
+            st.success("Every chunk with a final revision is in the merge.")
+    dropped = prog.dropped_concepts()
+    if not dropped.empty:
+        with st.expander(f"Concepts dropped by the merge, with the reason ({len(dropped)})"):
+            st.dataframe(dropped, hide_index=True)
+
+    st.subheader("Removed by the cleanup")
+    if prog.removed.empty:
+        st.info("No removed_items CSV in this run.")
+    else:
+        st.dataframe(prog.removed_by_code(), hide_index=True)
+        with st.expander(f"Every removed item ({len(prog.removed)})"):
+            codes = st.multiselect("Code", sorted(prog.removed["code"].unique()), key="removed_code")
+            table = prog.removed[prog.removed["code"].isin(codes)] if codes else prog.removed
+            st.dataframe(table, hide_index=True)
+
+    st.subheader("Curation decisions (read only)")
+    st.caption("Proposed by the curation agent or a person and accepted with scripts/curation.py; only "
+               "accepted decisions change the ontology, at the next refinement.")
+    if not prog.decisions:
+        st.info("No curation decision in this run (data/05_model_input/curation/decisions.jsonl).")
+    else:
+        st.dataframe(prog.decision_counts(), hide_index=True)
+        with st.expander(f"Every decision ({len(prog.decisions)})"):
+            st.dataframe(pd.DataFrame([{k: d.get(k) for k in ("id", "type", "status", "entity", "into", "rule_id",
+                                                              "chunk_id", "proposer", "reviewer", "created",
+                                                              "rationale")} for d in prog.decisions]),
+                         hide_index=True)
+
+
 PAGES = {"Overview": overview_page, "Entities": entities_page, "Relationships": relationships_page,
-         "Rules": rules_page, "Sources": sources_page}
+         "Rules": rules_page, "Sources": sources_page, "Progress": progress_page}
+WITHOUT_ONTOLOGY = ("Sources", "Progress")  # pages that work before the merge has produced an ontology
 
 
 def main() -> None:
@@ -560,11 +658,17 @@ def main() -> None:
         root = other or root
         if st.button("Reload files"):
             load.clear()
+            progress_of.clear()
+        follow = st.toggle("Follow the pipeline (check every 30 s)", key="follow")
         page = st.radio("Page", list(PAGES), key="page")
-    view = load(root, RunPaths.discover(root).signature())
-    if view.empty:
+    signature = RunPaths.discover(root).signature()
+    view = load(root, signature)
+    if follow:
+        watch(root, signature)
+    if view.empty and page not in WITHOUT_ONTOLOGY:
         st.warning(f"No ontology found under `{root}`. Expected eurlex_odrl_ontology_refined.json "
-                   "(flat) or data/07_model_output/ (project root).")
+                   "(flat) or data/07_model_output/ (project root): the merge has not run yet. "
+                   "Progress (and Sources, if the chunk texts are there) still show the pipeline.")
         st.stop()
     PAGES[page](view)
 

@@ -55,6 +55,7 @@ FILES = {
     "export_summary": ["ontology_export_summary.json", "data/08_reporting/ontology_export_summary.json"],
     "decisions": ["decisions.jsonl", "curation/decisions.jsonl", "data/05_model_input/curation/decisions.jsonl"],
     "batch_manifest": ["chunk_batch_manifest.csv", "data/03_primary/chunk_batch_manifest.csv"],
+    "chunk_issues": ["chunk_issues.csv", "logs/chunk_issues.csv"],
 }
 DIRS = {
     "candidates": ["ontology_candidates", "data/04_feature/ontology_candidates"],
@@ -62,6 +63,8 @@ DIRS = {
     "revisions": ["ontology_revisions", "data/04_feature/ontology_revisions"],
     "removed_items": ["removed_items", "data/08_reporting/removed_items"],
     "merge_coverage": ["merge_coverage", "data/08_reporting/merge_coverage"],
+    "merge_provenance": ["ontology_merges_partition_provenance",
+                         "data/05_model_input/ontology_merges_partition_provenance"],
 }
 
 

@@ -2,15 +2,17 @@
 open an entity from a rule (and back) work. Runs the Streamlit script headless with AppTest."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from tests.test_ontology_viewer import BASELINE, _write_flat
+from tests.test_ontology_viewer import BASELINE, CORE, _write_flat
+from tests.test_ontology_viewer_progress import _write as write_progress
 
 APP = Path(__file__).resolve().parents[1] / "src" / "eurlex_ontology_generation" / "viewer" / "app.py"
-PAGES = ["Overview", "Entities", "Relationships", "Rules", "Sources"]
+PAGES = ["Overview", "Entities", "Relationships", "Rules", "Sources", "Progress"]
 
 
 def _app(root: Path, monkeypatch) -> AppTest:
@@ -124,6 +126,32 @@ def test_chunk_choice_survives_a_page_change(app):
     _open(at, "Overview")
     _open(at, "Sources")
     assert at.selectbox(key="chunk_box").value == "32016D2371_9"
+
+
+def test_progress_page(tmp_path, monkeypatch):
+    root = write_progress(tmp_path / "run")  # pipeline tables, then the ontology in the same folder
+    (root / "eurlex_odrl_ontology_refined.json").write_text(json.dumps(CORE), encoding="utf-8")
+    at = _open(_app(root, monkeypatch), "Progress")
+    assert "5 of 18 chunks completed" in at.get("progress")[0].proto.text
+    assert any("failed or still running" in w.value for w in at.warning)
+    assert any("not in the merge yet: C_0" in w.value for w in at.warning)
+    assert "Curation decisions (read only)" in [h.value for h in at.subheader]
+
+
+def test_progress_and_sources_work_before_the_merge(tmp_path, monkeypatch):
+    root = write_progress(tmp_path / "run")  # pipeline tables, no ontology yet
+    at = _app(root, monkeypatch)
+    assert "the merge has not run yet" in at.warning[0].value
+    at = _open(at, "Progress")
+    assert "5 of 18 chunks completed" in at.get("progress")[0].proto.text
+    _open(at, "Sources")
+    _open(at, "Entities")
+    assert "No ontology found" in at.warning[0].value
+
+
+def test_follow_toggle_runs(app):
+    app.sidebar.toggle(key="follow").set_value(True).run()
+    assert not app.exception, app.exception
 
 
 def test_filters_narrow_the_table(app):
