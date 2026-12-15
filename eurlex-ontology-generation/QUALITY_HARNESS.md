@@ -350,6 +350,9 @@ ontology (`utils/review_layers.py`).
   (actor `human`). The curation workbench validates decisions on both layers.
 - `scripts/link_concepts.py` links the concepts of both layers;
   `scripts/batch_report.py --unreviewed` counts both.
+- **Viewer.** `viewer/app.py` (README "View the ontology") shows both layers read-only:
+  every element with its `review_status`, the chunk verdicts behind it and its quotes
+  highlighted in the chunk text.
 
 ### 0j. One answer per missing item
 

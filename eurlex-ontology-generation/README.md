@@ -160,6 +160,40 @@ links: `merge_entities` / `keep_distinct` (the candidates in
 pending links of an entity). Typing and classes: `set_typing`, `promote_class`, `demote_class`,
 `remove_rule`.
 
+## View the ontology
+
+A read-only Streamlit app shows the ontology being built: the entities, the relationships and
+the rules, where each one comes from in the act, and whether it is confirmed (core layer) or not
+(unreviewed layer, with the review's reasons).
+
+```
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py -- --root data/09_baseline/<run>
+```
+
+Without `--root` it reads the live outputs under `data/` (`ONTOLOGY_VIEWER_ROOT` sets the
+default too). `--root` can also be a flat snapshot of a run: the refined and unreviewed JSON, the
+refinement report, `entity_candidates.json`, the export summary, and the folders
+`ontology_candidates/`, `ontology_reviews/`, `ontology_revisions/`, `removed_items/`,
+`merge_coverage/` side by side. The sidebar switches between the live run and the snapshots in
+`data/09_baseline/`.
+
+| Page | Shows |
+|---|---|
+| Overview | elements confirmed / not confirmed per type and per act, SHACL results, what each state means |
+| Entities | classes and individuals with filters; per entity: state and reasons, Wikidata / EuroVoc links, quotes, rules and relationships |
+| Relationships | relationships with filters and a graph (around an entity, one act, everything) |
+| Rules | permissions, prohibitions and duties; per rule: party, action, asset, constraints, the source sentence in its chunk |
+| Sources | per act and chunk: the chunk text with the extracted passages marked (green confirmed, red not), the review of each round |
+| Progress | batches, chunks per step and review round, chunks not yet merged, items removed by the cleanup, curation decisions |
+
+"Confirmed" means in the core layer: approved by a re-review (`approved`), promoted by a person
+(`human_approved`) or used by a core rule (`referenced_by_core_rule`). Links chosen by a model,
+possible duplicates and pending curation decisions are shown as notes; they do not change the
+state. The app never writes: decisions are taken with the curation tools above. "Follow the
+pipeline" in the sidebar reloads the page when a run writes new files; before the first merge
+only Progress and Sources have something to show.
+
 ## Tests
 
 ```
@@ -180,6 +214,7 @@ them by path: a `-k "not test_run"` filter also deselects tests whose name conta
 | `src/eurlex_ontology_generation/utils/` | shared code: chunking, LLM client, provenance, change log, repair, merge, linking, export |
 | `src/eurlex_ontology_generation/resources/` | controlled vocabulary, gazetteer, SHACL shapes |
 | `src/eurlex_ontology_generation/agent/` | curation agent (MCP server) and extraction agent (`extraction/`) |
+| `src/eurlex_ontology_generation/viewer/` | read-only ontology viewer (Streamlit app, data layer, graph, progress) |
 | `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`, `make_api_env_with_repair.py`), sample runs (`run_sample.sh`) |
 | `evaluation/` | gold rules, frozen scorer, paired comparison |
 | `agent_skills/`, `agent_skills_lib002/` | skills of the extraction agent (default library; frozen library of its scored run) |
