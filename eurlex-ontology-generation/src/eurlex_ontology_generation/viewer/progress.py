@@ -14,10 +14,25 @@ from ..utils.run_tables import FINAL, final_revisions
 from .data import RunPaths, _jsonl, read_parts
 
 BATCH_STATUSES = ("completed", "running", "failed", "pending")
+AGENT_FINAL = "agent_final"  # revision row written by the extraction agent (--mode agent)
 
 
 def _truthy(series: pd.Series) -> pd.Series:
     return series.fillna("").astype(str).str.strip().str.lower().isin(("true", "1", "yes"))
+
+
+def final_chunks(revisions: pd.DataFrame) -> list[str]:
+    """Chunks whose latest revision holds the ontology that goes to the merge.
+
+    utils/run_tables.final_revisions (shared with the scorer export) leaves out agent rows,
+    because agent runs are scored on their candidate; the merge reads them all the same, so
+    here an `agent_final` row with an ontology counts as final too."""
+    if revisions.empty:
+        return []
+    done = final_revisions(revisions)
+    agent = (done["revision_status"].fillna("").astype(str) == AGENT_FINAL) & \
+        (done["ontology"].fillna("").astype(str).str.strip() != "")
+    return sorted(done.index[done[FINAL] | agent])
 
 
 def _rounds(df: pd.DataFrame) -> pd.Series:
@@ -66,7 +81,7 @@ class Progress:
         if not self.revisions.empty:
             status = self.revisions["revision_status"].fillna("").astype(str)
             out["revised"] = self.revisions.loc[status == "revised", "chunk_id"].nunique()
-            out["final_ontology"] = int(final_revisions(self.revisions)[FINAL].sum())
+            out["final_ontology"] = len(final_chunks(self.revisions))
         if not self.reviews.empty:
             latest = self.reviews.assign(_r=_rounds(self.reviews)).sort_values("_r", kind="stable") \
                 .drop_duplicates("chunk_id", keep="last")
@@ -112,10 +127,9 @@ class Progress:
     def waiting_for_merge(self) -> list[str]:
         """Chunks with a final revision that the partition merge has not seen yet
         (empty when the run has no merge output: then nothing can be said)."""
-        if self.merged_chunks is None or self.revisions.empty:
+        if self.merged_chunks is None:
             return []
-        done = final_revisions(self.revisions)
-        return sorted(c for c in done.index[done[FINAL]] if c not in self.merged_chunks)
+        return [c for c in final_chunks(self.revisions) if c not in self.merged_chunks]
 
     def dropped_concepts(self) -> pd.DataFrame:
         rows = []

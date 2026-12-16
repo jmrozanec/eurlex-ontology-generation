@@ -586,8 +586,9 @@ def progress_page(view: OntologyView) -> None:  # noqa: PLR0912, PLR0915 - one s
     steps = prog.steps()
     for col, (name, n) in zip(st.columns(len(steps)), steps.items(), strict=True):
         col.metric(name.replace("_", " ").capitalize(), n)
-    st.caption("Approved = approved by its latest review. Final ontology = chunks whose latest revision "
-               "holds the ontology that goes to the merge.")
+    st.caption("Approved = approved by its latest review (in agent runs: by the agent's own check). Final "
+               "ontology = chunks whose latest revision holds the ontology that goes to the merge (in agent "
+               "runs: the agent's `agent_final` row).")
     rounds = prog.rounds()
     if not rounds.empty:
         st.dataframe(rounds, hide_index=True)

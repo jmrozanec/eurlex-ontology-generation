@@ -118,6 +118,50 @@ def test_last_update_and_empty_run(prog, tmp_path):
     assert empty.rounds().empty and empty.partitions().empty and empty.last_update() is None
 
 
+def _write_agent_run(root: Path) -> Path:
+    """Tables as pipelines/ontology_agent writes them: one review and one revision row per chunk,
+    round 1, status "agent", revision_status agent_final (or agent_failed, no ontology)."""
+    for sub in ("ontology_candidates", "ontology_reviews", "ontology_revisions", "merge_coverage"):
+        (root / sub).mkdir(parents=True)
+    chunks = [("G_0", "agent_final", '{"classes": []}', "True"), ("G_1", "agent_final", '{"classes": []}', "False"),
+              ("G_2", "agent_failed", "", "False")]
+    pd.DataFrame([{"batch_id": "0", "chunk_id": c, "CELEX": "G"} for c, *_ in chunks]).to_csv(
+        root / "ontology_candidates" / "part_000.csv", index=False)
+    pd.DataFrame([{"chunk_id": c, "round": 1, "status": "agent", "approved": a} for c, _, _, a in chunks]).to_csv(
+        root / "ontology_reviews" / "part_000.csv", index=False)
+    pd.DataFrame([{"chunk_id": c, "round": 1, "revision_status": s, "ontology": o} for c, s, o, _ in chunks]).to_csv(
+        root / "ontology_revisions" / "part_000.csv", index=False)
+    (root / "merge_coverage" / "part_000.json").write_text(
+        json.dumps({"coverage": 1.0, "concept_mapping": [{"source_id": "G_0"}]}), encoding="utf-8")
+    return root
+
+
+def test_agent_run_counts_agent_final_rows(tmp_path):
+    prog = load_progress(_write_agent_run(tmp_path / "agent"))
+    steps = prog.steps()
+    assert steps["final_ontology"] == len(["G_0", "G_1"])  # agent_failed has no ontology
+    assert steps["approved"] == 1 and steps["revised"] == 0
+    assert prog.waiting_for_merge() == ["G_1"]
+    assert prog.rounds().set_index("round").loc[1, "revision agent_final"] == len(["G_0", "G_1"])
+
+
+def test_shared_final_revisions_is_unchanged(tmp_path):
+    """The scorer-export rule (utils/run_tables) still leaves agent rows out; only the viewer counts them."""
+    from eurlex_ontology_generation.utils.run_tables import (  # noqa: PLC0415
+        FINAL,
+        final_revisions,
+    )
+    prog = load_progress(_write_agent_run(tmp_path / "agent"))
+    assert not final_revisions(prog.revisions)[FINAL].any()
+
+
+def test_mixed_run_counts_pipeline_and_agent_rows(prog):
+    agent = pd.DataFrame([{"chunk_id": "H_0", "round": "1", "revision_status": "agent_final", "ontology": "{}"}])
+    prog.revisions = pd.concat([prog.revisions, agent], ignore_index=True)
+    assert prog.steps()["final_ontology"] == len(["A_0", "A_1", "C_0", "H_0"])
+    assert prog.waiting_for_merge() == ["C_0", "H_0"]
+
+
 @pytest.mark.skipif(not BASELINE.exists(), reason="baseline run not available")
 def test_baseline_progress():
     prog = load_progress(BASELINE)

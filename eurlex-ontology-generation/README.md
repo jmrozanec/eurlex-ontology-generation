@@ -176,7 +176,10 @@ default too). `--root` can also be a flat snapshot of a run: the refined and unr
 refinement report, `entity_candidates.json`, the export summary, and the folders
 `ontology_candidates/`, `ontology_reviews/`, `ontology_revisions/`, `removed_items/`,
 `merge_coverage/` side by side. The sidebar switches between the live run and the snapshots in
-`data/09_baseline/`.
+`data/09_baseline/`. The run can come from any backend (Ollama on Colab, DeepSeek, Claude): the
+view reads only the output files. A folder archived by `scripts/run_sample.sh` opens as it is
+(`--root <runs dir>/<run>`). In agent runs (`--mode agent`) "approved" is the agent's own check,
+not a review, and the `agent_final` row is the chunk's final ontology.
 
 | Page | Shows |
 |---|---|
