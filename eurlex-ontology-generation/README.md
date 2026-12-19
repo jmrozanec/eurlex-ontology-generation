@@ -197,6 +197,35 @@ state. The app never writes: decisions are taken with the curation tools above. 
 pipeline" in the sidebar reloads the page when a run writes new files; before the first merge
 only Progress and Sources have something to show.
 
+## One interface for the viewer and the review dashboard
+
+`app.py` opens the ontology viewer and the non-fit review dashboard (`dashboard/app.py`) in one
+app; the menu at the top switches between them.
+
+```
+uv run streamlit run app.py -- --root <run folder> --cards-dir <cards folder>
+```
+
+| Menu | App | Options | Writes |
+|---|---|---|---|
+| Ontology viewer | the read-only view described above (opens first) | `--root` | nothing |
+| Non-fit review | a person reviews proposal cards for provisions the ODRL rule schema cannot hold | `--cards-dir`, `--source` | `decisions.jsonl` and `samples.jsonl` in the cards folder |
+
+All options are optional and have the same defaults and environment variables as in the two apps
+(`ONTOLOGY_VIEWER_ROOT`, `NONFIT_CARDS_DIR`, `NONFIT_SOURCE_DIR`). The cards folder is the output of
+`python -m eurlex_ontology_generation.nonfit.propose`; without one, the dashboard says so and the
+viewer still works. Each app runs unchanged and still starts on its own:
+
+```
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py -- --root <run folder>
+uv run streamlit run dashboard/app.py -- --cards-dir <cards folder>
+```
+
+Switching keeps the page, the filters, the reviewer's name and unsaved text; the dashboard's
+Category filter starts empty again. Reloading the browser page resets both apps, so check the
+Reviewer field before deciding. If one of the apps gets a new input widget, add its key to the lists
+in `app.py` to keep its value too.
+
 ## Tests
 
 ```
@@ -218,6 +247,8 @@ them by path: a `-k "not test_run"` filter also deselects tests whose name conta
 | `src/eurlex_ontology_generation/resources/` | controlled vocabulary, gazetteer, SHACL shapes |
 | `src/eurlex_ontology_generation/agent/` | curation agent (MCP server) and extraction agent (`extraction/`) |
 | `src/eurlex_ontology_generation/viewer/` | read-only ontology viewer (Streamlit app, data layer, graph, progress) |
+| `app.py` | one interface for the ontology viewer and the review dashboard |
+| `dashboard/` | review dashboard for non-fit proposal cards (Streamlit app) |
 | `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`, `make_api_env_with_repair.py`), sample runs (`run_sample.sh`) |
 | `evaluation/` | gold rules, frozen scorer, paired comparison |
 | `agent_skills/`, `agent_skills_lib002/` | skills of the extraction agent (default library; frozen library of its scored run) |
