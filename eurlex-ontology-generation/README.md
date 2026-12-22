@@ -160,6 +160,72 @@ links: `merge_entities` / `keep_distinct` (the candidates in
 pending links of an entity). Typing and classes: `set_typing`, `promote_class`, `demote_class`,
 `remove_rule`.
 
+## View the ontology
+
+A read-only Streamlit app shows the ontology being built: the entities, the relationships and
+the rules, where each one comes from in the act, and whether it is confirmed (core layer) or not
+(unreviewed layer, with the review's reasons).
+
+```
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py -- --root data/09_baseline/<run>
+```
+
+Without `--root` it reads the live outputs under `data/` (`ONTOLOGY_VIEWER_ROOT` sets the
+default too). `--root` can also be a flat snapshot of a run: the refined and unreviewed JSON, the
+refinement report, `entity_candidates.json`, the export summary, and the folders
+`ontology_candidates/`, `ontology_reviews/`, `ontology_revisions/`, `removed_items/`,
+`merge_coverage/` side by side. The sidebar switches between the live run and the snapshots in
+`data/09_baseline/`. The run can come from any backend (Ollama on Colab, DeepSeek, Claude): the
+view reads only the output files. A folder archived by `scripts/run_sample.sh` opens as it is
+(`--root <runs dir>/<run>`). In agent runs (`--mode agent`) "approved" is the agent's own check,
+not a review, and the `agent_final` row is the chunk's final ontology.
+
+| Page | Shows |
+|---|---|
+| Overview | elements confirmed / not confirmed per type and per act, SHACL results, what each state means |
+| Entities | classes and individuals with filters; per entity: state and reasons, Wikidata / EuroVoc links, quotes, rules and relationships |
+| Relationships | relationships with filters and a graph (around an entity, one act, everything) |
+| Rules | permissions, prohibitions and duties; per rule: party, action, asset, constraints, the source sentence in its chunk |
+| Sources | per act and chunk: the chunk text with the extracted passages marked (green confirmed, red not), the review of each round |
+| Progress | batches, chunks per step and review round, chunks not yet merged, items removed by the cleanup, curation decisions |
+
+"Confirmed" means in the core layer: approved by a re-review (`approved`), promoted by a person
+(`human_approved`) or used by a core rule (`referenced_by_core_rule`). Links chosen by a model,
+possible duplicates and pending curation decisions are shown as notes; they do not change the
+state. The app never writes: decisions are taken with the curation tools above. "Follow the
+pipeline" in the sidebar reloads the page when a run writes new files; before the first merge
+only Progress and Sources have something to show.
+
+## One interface for the viewer and the review dashboard
+
+`app.py` opens the ontology viewer and the non-fit review dashboard (`dashboard/app.py`) in one
+app; the menu at the top switches between them.
+
+```
+uv run streamlit run app.py -- --root <run folder> --cards-dir <cards folder>
+```
+
+| Menu | App | Options | Writes |
+|---|---|---|---|
+| Ontology viewer | the read-only view described above (opens first) | `--root` | nothing |
+| Non-fit review | a person reviews proposal cards for provisions the ODRL rule schema cannot hold | `--cards-dir`, `--source` | `decisions.jsonl` and `samples.jsonl` in the cards folder |
+
+All options are optional and have the same defaults and environment variables as in the two apps
+(`ONTOLOGY_VIEWER_ROOT`, `NONFIT_CARDS_DIR`, `NONFIT_SOURCE_DIR`). The cards folder is the output of
+`python -m eurlex_ontology_generation.nonfit.propose`; without one, the dashboard says so and the
+viewer still works. Each app runs unchanged and still starts on its own:
+
+```
+uv run streamlit run src/eurlex_ontology_generation/viewer/app.py -- --root <run folder>
+uv run streamlit run dashboard/app.py -- --cards-dir <cards folder>
+```
+
+Switching keeps the page, the filters, the reviewer's name and unsaved text; the dashboard's
+Category filter starts empty again. Reloading the browser page resets both apps, so check the
+Reviewer field before deciding. If one of the apps gets a new input widget, add its key to the lists
+in `app.py` to keep its value too.
+
 ## Tests
 
 ```
@@ -180,6 +246,9 @@ them by path: a `-k "not test_run"` filter also deselects tests whose name conta
 | `src/eurlex_ontology_generation/utils/` | shared code: chunking, LLM client, provenance, change log, repair, merge, linking, export |
 | `src/eurlex_ontology_generation/resources/` | controlled vocabulary, gazetteer, SHACL shapes |
 | `src/eurlex_ontology_generation/agent/` | curation agent (MCP server) and extraction agent (`extraction/`) |
+| `src/eurlex_ontology_generation/viewer/` | read-only ontology viewer (Streamlit app, data layer, graph, progress) |
+| `app.py` | one interface for the ontology viewer and the review dashboard |
+| `dashboard/` | review dashboard for non-fit proposal cards (Streamlit app) |
 | `scripts/` | orchestration, reports, evaluation, curation, linking, API envs (`make_api_env.py`, `make_api_env_with_repair.py`), sample runs (`run_sample.sh`) |
 | `evaluation/` | gold rules, frozen scorer, paired comparison |
 | `agent_skills/`, `agent_skills_lib002/` | skills of the extraction agent (default library; frozen library of its scored run) |
